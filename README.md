@@ -228,4 +228,4 @@ Thanks to the contributors and community members who report issues, test devices
 - [BubbleWM](https://github.com/Ruraam/BubbleWM) — Native, lightweight Wayland compositor written in Rust.
 - [BubbleTerm](https://github.com/Ruraam/BubbleTerm) — Native Wayland terminal emulator written in Rust.
 
-**Project showcase:** [Ruraam Technologies](https://ruraam.github.io/) — discover the other projects in the ecosystem.
+**Project showcase:** [Ruraam Technologies](https://ruraam.github.io/?v=2) — discover the other projects in the ecosystem.
