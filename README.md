@@ -15,7 +15,8 @@
   <a href="https://github.com/Ruraam/Uraam/releases/latest"><strong>Download latest release</strong></a> ·
   <a href="#install">Install</a> ·
   <a href="Docs/Quick-Start-Guide.md">Quick start</a> ·
-  <a href="https://github.com/Ruraam/Uraam/issues">Report an issue</a>
+  <a href="https://github.com/Ruraam/Uraam/issues">Report an issue</a> ·
+  <a href="Docs/README.fr.md">Français</a>
 </p>
 
 URAAM is an open-source Bash toolkit for managing Android applications from a terminal. It provides package preview, carefully gated debloating, backup and restoration lists, APK installation, wireless ADB helpers, and support for multiple device-control backends.
@@ -41,6 +42,7 @@ Remove or disable unwanted Android apps for user 0 without flashing firmware or 
 ## Contents
 
 - [Features](#features)
+- [Screenshots](#screenshots)
 - [Supported environments](#supported-environments)
 - [Install](#install)
 - [Connect an Android device](#connect-an-android-device)
@@ -69,6 +71,16 @@ Remove or disable unwanted Android apps for user 0 without flashing firmware or 
 - **Batch APK installation:** install APK files placed in the configured Apps directory.
 - **Logs and updater:** inspect operation logs and use the built-in updater where supported.
 - **Optional desktop foundation:** an experimental GTK4 frontend can display device status and the installed user-0 package inventory; the Bash CLI remains the complete interface for package operations.
+
+## Screenshots
+
+<!-- Maintainers: add real screenshots under assets/screenshots/ when available.
+Suggested views: Linux CLI dashboard, Termux dashboard, UAD-NG preview/dry-run,
+and GTK4 device inventory. Redact device serials, IP addresses and personal data.
+Use descriptive alt text and indicate the tested version and environment.
+Do not depict unimplemented GUI package-changing operations. -->
+
+Screenshots of the CLI and experimental desktop frontend will be added from real device tests.
 
 ## Supported environments
 
@@ -199,6 +211,8 @@ Paths depend on how URAAM is installed:
 For installed paths, `XDG_DATA_HOME` and `XDG_CONFIG_HOME` are respected when set. The exact active paths are printed in the dashboard.
 
 ## Documentation
+
+French introduction: [Présentation et démarrage en français](Docs/README.fr.md).
 
 | Guide | Description |
 |---|---|
