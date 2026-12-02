@@ -3,7 +3,7 @@
 </p>
 
 <h1 align="center">URAAM</h1>
-<p align="center"><strong>Universal Ruvomain ADB App Manager</strong></p>
+<p align="center"><strong>Universal Ruvomain ADB App Manager</strong><br>Open-source Android debloater and package manager for Linux, Termux and ADB</p>
 <p align="center">
   <a href="https://github.com/Ruraam/Uraam/actions"><img src="https://img.shields.io/github/actions/workflow/status/Ruraam/Uraam/shell-safety.yml?branch=main&label=shell%20safety" alt="Shell safety CI"></a>
   <a href="https://github.com/Ruraam/Uraam/blob/main/LICENSE.md"><img src="https://img.shields.io/github/license/Ruraam/Uraam" alt="GPL-3.0 license"></a>
@@ -11,11 +11,32 @@
   <a href="https://github.com/Ruraam/Uraam/stargazers"><img src="https://img.shields.io/github/stars/Ruraam/Uraam" alt="GitHub stars"></a>
 </p>
 
+<p align="center">
+  <a href="https://github.com/Ruraam/Uraam/releases/latest"><strong>Download latest release</strong></a> ·
+  <a href="#install">Install</a> ·
+  <a href="Docs/Quick-Start-Guide.md">Quick start</a> ·
+  <a href="https://github.com/Ruraam/Uraam/issues">Report an issue</a>
+</p>
+
 URAAM is an open-source Bash toolkit for managing Android applications from a terminal. It provides package preview, carefully gated debloating, backup and restoration lists, APK installation, wireless ADB helpers, and support for multiple device-control backends.
 
 It is designed to keep operations visible: URAAM shows the packages it intends to affect, requires explicit confirmation for destructive debloating, and records interrupted operations for manual reconciliation.
 
 > **Important:** Android package changes can remove features or make a device unstable. UAD risk labels and OEM profiles are advisory data, not guarantees. Read the preview, keep a backup, and never remove a package unless you understand its role.
+
+## Why URAAM?
+
+Remove or disable unwanted Android apps for user 0 without flashing firmware or modifying system partitions. Use ADB without rooting your phone, or choose Shizuku or local root where available.
+
+| Need | URAAM workflow |
+|---|---|
+| Understand what can be removed | UAD-NG descriptions, risk labels and dependency context |
+| Check changes before applying | Package preview and dry-run |
+| Avoid accidental bulk removal | Explicit package selection, protected-package guards and apply confirmation |
+| Recover available system packages | Export and restore package lists (not a full device backup) |
+| Manage Android from a terminal | Linux, Termux and other supported environments |
+
+**Desktop status:** the optional GTK4 frontend currently provides device and package inventory views. Package-changing operations remain in the CLI.
 
 ## Contents
 
@@ -73,11 +94,11 @@ bash <(curl -fsSL https://raw.githubusercontent.com/Ruraam/Uraam/main/installer.
 
 If curl is unavailable, download `installer.sh` from this repository and run it locally with Bash. On Linux desktops, the installer asks whether to install the optional GTK4 desktop frontend. Choosing No keeps the Bash-only installation unchanged. Termux remains CLI-only.
 
-### Debian / Ubuntu / Termux
+### Debian / Ubuntu and Debup
 
-Via **[Debup](https://github.com/Uraam/debup)**
+Via **[Debup](https://github.com/Ruraam/debup)**
 
-Install and update Uraam via APT or Github Releases. 
+Install and update Uraam via APT or GitHub Releases on supported Debian-based hosts. For Termux, use the universal installer above. 
 
 install Debup via interactive menu:
 ```bash
@@ -218,6 +239,10 @@ URAAM is distributed under the [GNU General Public License v3.0](LICENSE.md). Th
 Package risk metadata is sourced from [Universal Debloater Alliance – Next Generation](https://github.com/Universal-Debloater-Alliance/universal-android-debloater-next-generation). See the pinned source revision in [Configs/uad/source.json](Configs/uad/source.json).
 
 Thanks to the contributors and community members who report issues, test devices and share configuration profiles.
+
+## Support the project
+
+If URAAM is useful to you, consider starring the repository or sharing it with other Android and Linux users. Device-specific feedback is especially valuable: include the Android version, device model, backend and reproducible steps, and redact serial numbers or other personal information from logs.
 
 ## Related projects
 
