@@ -1,6 +1,7 @@
 {
   "name": "Ruvomain Protocol T2",
   "description": "Tier 2 -  Optional Features (Moderate)",
+  "author": "Ruvyrom",
   "version": "1.0",
   "apps": [
     {
@@ -188,9 +189,6 @@
     },
     {
       "packageName": "com.android.wallpaperbackup"
-    },
-    {
-      "packageName": "com.android.calllogbackup"
     },
     {
       "packageName": "com.samsung.slsi.telephony.silentlogging"

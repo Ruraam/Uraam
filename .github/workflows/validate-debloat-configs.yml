@@ -6,6 +6,7 @@ on:
       - "Configs/debloat/**/*.json"
       - "Configs/debloat/*.json"
       - "Configs/debloat/README.md"
+      - "Configs/uad/**"
       - "Docs/UAD-NG-review-catalog.md"
       - "scripts/validate-debloat-json.py"
       - ".github/workflows/validate-debloat-configs.yml"
@@ -15,6 +16,7 @@ on:
     paths:
       - "Configs/debloat/**/*.json"
       - "Configs/debloat/*.json"
+      - "Configs/uad/**"
       - "scripts/validate-debloat-json.py"
       - ".github/workflows/validate-debloat-configs.yml"
 
@@ -36,7 +38,7 @@ jobs:
         with:
           python-version: "3.x"
 
-      - name: Validate changed JSON profiles and UAD classifications
+      - name: Validate JSON profiles against the bundled UAD-NG catalogue
         env:
           EVENT_NAME: ${{ github.event_name }}
           BASE_REF: ${{ github.event.pull_request.base.ref }}
@@ -49,12 +51,22 @@ jobs:
           else
             diff_range="$BEFORE_SHA $HEAD_SHA"
           fi
-          changed_json="$(git diff --name-only $diff_range -- Configs/debloat | grep 'json$' || true)"
-          if [ -z "$changed_json" ]; then
-            echo "No debloat JSON profiles changed; skipping profile validation."
-            exit 0
+          changed="$(git diff --name-only $diff_range || true)"
+          full=0
+          [ "$EVENT_NAME" = "pull_request" ] || full=1
+          if printf '%s\n' "$changed" | grep -qE '^(Configs/uad/|Configs/debloat/README\.md$|Docs/UAD-NG-review-catalog\.md$|scripts/validate-debloat-json\.py$|\.github/workflows/validate-debloat-configs\.yml$)'; then
+            full=1
           fi
-          mapfile -t files <<< "$changed_json"
-          printf 'Validating %s changed JSON profile(s):\n' "${#files[@]}"
-          printf ' - %s\n' "${files[@]}"
-          python3 scripts/validate-debloat-json.py "${files[@]}"
+          if [ "$full" -eq 1 ]; then
+            echo "Catalogue, validator or workflow changed: revalidating every profile."
+            python3 scripts/validate-debloat-json.py
+          else
+            mapfile -t files < <(printf '%s\n' "$changed" | grep '^Configs/debloat/.*json$' || true)
+            if ((${#files[@]})); then
+              printf 'Validating %s changed JSON profile(s):\n' "${#files[@]}"
+              printf ' - %s\n' "${files[@]}"
+              python3 scripts/validate-debloat-json.py "${files[@]}"
+            else
+              echo "No debloat JSON profiles changed; skipping profile validation."
+            fi
+          fi

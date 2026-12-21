@@ -1,6 +1,7 @@
 {
   "name": "Ruvomain P6 wifi bluetooth only",
   "description": "LineageOS debloat wifi bluetooth only",
+  "author": "Ruvyrom",
   "createdDate": 1780430199489,
   "version": "1.0",
   "apps": [

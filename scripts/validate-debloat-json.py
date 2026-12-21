@@ -1,30 +1,37 @@
 #!/usr/bin/env python3
-"""Validate URAAM debloat JSON files and conservative profiles against pinned UAD-NG data."""
+"""Validate URAAM debloat JSON files and conservative profiles against the bundled UAD-NG data."""
 
 from __future__ import annotations
 
 import json
+import re
 import sys
-import urllib.request
 from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG_DIR = ROOT / "Configs" / "debloat"
-UAD_REVISION = "9fcad87bf78c52c4270504bc8880139d95a27a29"
-UAD_URL = (
-    "https://raw.githubusercontent.com/Universal-Debloater-Alliance/"
-    "universal-android-debloater-next-generation/"
-    f"{UAD_REVISION}/resources/assets/uad_lists.json"
-)
+UAD_FILE = ROOT / "Configs" / "uad" / "uad_lists.json"
+UAD_MANIFEST = ROOT / "Configs" / "uad" / "source.json"
+
+# Same package identifier grammar as the URAAM runtime
+# (load_packages_from_json in uraam.sh).
+PACKAGE_ID = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$")
 
 
 def load_uad() -> Any:
-    request = urllib.request.Request(
-        UAD_URL, headers={"User-Agent": "URAAM-config-validator"}
-    )
-    with urllib.request.urlopen(request, timeout=45) as response:
-        return json.loads(response.read().decode("utf-8"))
+    """Load the catalogue bundled with URAAM; never touch the network."""
+    return json.loads(UAD_FILE.read_text(encoding="utf-8"))
+
+
+def pinned_revision() -> str:
+    """Read the single pinned revision from the UAD-NG manifest."""
+    try:
+        manifest = json.loads(UAD_MANIFEST.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return "unknown"
+    revision = manifest.get("source_revision")
+    return revision if isinstance(revision, str) and revision else "unknown"
 
 
 def package_records(data: Any) -> dict[str, dict[str, Any]]:
@@ -62,8 +69,8 @@ def main() -> int:
 
     try:
         uad = package_records(load_uad())
-    except Exception as exc:  # network, HTTP, or malformed source
-        print(f"ERROR: cannot load pinned UAD-NG database: {exc}", file=sys.stderr)
+    except Exception as exc:  # missing or malformed bundled catalogue
+        print(f"ERROR: cannot load bundled UAD-NG database: {exc}", file=sys.stderr)
         return 1
 
     if not uad:
@@ -128,6 +135,9 @@ def main() -> int:
             if not isinstance(package, str) or not package.strip():
                 errors.append(f"{where}.packageName must be a non-empty string")
                 continue
+            if not PACKAGE_ID.fullmatch(package):
+                errors.append(f"{where}.packageName is not a valid Android package ID: {package!r}")
+                continue
             if package in seen:
                 errors.append(f"{path.name}: duplicate package ID '{package}'")
             seen.add(package)
@@ -152,9 +162,9 @@ def main() -> int:
         return 1
 
     print(
-        f"Validated {len(json_files)} selected JSON profiles; "
+        f"Validated {len(json_files)} selected JSON profiles offline; "
         f"{sum(1 for p in json_files if p.name.startswith('Safe-'))} Safe profiles "
-        f"checked against UAD-NG revision {UAD_REVISION}."
+        f"checked against bundled UAD-NG revision {pinned_revision()}."
     )
     return 0
 
