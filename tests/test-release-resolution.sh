@@ -104,6 +104,7 @@ reset_logs
     pause_menu() { :; }
     gui_dependencies() { return 1; }
     confirm_yes() { case "$1" in *Desktop*) return 1 ;; *) return 0 ;; esac; }
+    run_as_root() { "$@"; }
 
     [[ "$(resolve_latest_release_tag)" == "v5.2.0" ]] || fail "installer did not resolve the redirect tag"
     pass "installer resolves the latest tag from the release redirect"
