@@ -179,6 +179,15 @@ mod tests {
     }
 
     #[test]
+    fn single_segment_identity_is_not_a_profile_package() {
+        let mut packages = BTreeSet::new();
+        extract(&json!({"packageName": "android"}), &mut packages);
+        assert!(packages.is_empty());
+        extract(&json!({"packageName": "com.example.app"}), &mut packages);
+        assert_eq!(packages.len(), 1);
+    }
+
+    #[test]
     fn empty_or_invalid_input_has_no_packages() {
         let mut packages = BTreeSet::new();
         extract(&json!({"foo": 1}), &mut packages);
