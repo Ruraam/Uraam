@@ -1,0 +1,56 @@
+name: URAAM Rust API spike
+
+on:
+  push:
+    paths:
+      - "spike/rust-api/**"
+      - "spike/rust-core/**"
+      - ".github/workflows/rust-api-spike.yml"
+  pull_request:
+    paths:
+      - "spike/rust-api/**"
+      - "spike/rust-core/**"
+      - ".github/workflows/rust-api-spike.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rust-api:
+    name: Rust tests and Bash differential (read-only, fixtures)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.x"
+
+      - name: Install jq
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes jq
+
+      - name: Toolchain
+        run: |
+          rustc --version
+          cargo --version
+
+      - name: Policy-core tests
+        run: cargo test --locked --manifest-path spike/rust-core/Cargo.toml
+
+      - name: API tests
+        run: cargo test --locked --manifest-path spike/rust-api/Cargo.toml
+
+      - name: Clippy
+        run: |
+          cargo clippy --locked --manifest-path spike/rust-core/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path spike/rust-api/Cargo.toml --all-targets -- -D warnings
+
+      - name: Bash API differential
+        run: |
+          cargo build --release --locked --manifest-path spike/rust-api/Cargo.toml
+          python3 spike/rust-api/differential/api_diff.py

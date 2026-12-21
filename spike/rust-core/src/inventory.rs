@@ -54,6 +54,11 @@ impl InstalledPackages {
         self.0.contains(package)
     }
 
+    /// Sorted, de-duplicated package identifiers (the engine's `sort -u`).
+    pub fn iter(&self) -> impl Iterator<Item = &PackageId> {
+        self.0.iter()
+    }
+
     pub fn len(&self) -> usize {
         self.0.len()
     }
@@ -138,6 +143,15 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn iterator_is_sorted_and_deduplicated() {
+        let inventory =
+            InstalledPackages::parse_pm_output("package:z.a\npackage:a.b\npackage:z.a\n", false)
+                .unwrap();
+        let names: Vec<&str> = inventory.iter().map(|p| p.as_str()).collect();
+        assert_eq!(names, ["a.b", "z.a"]);
     }
 
     #[test]
