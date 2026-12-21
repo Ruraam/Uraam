@@ -13,7 +13,7 @@ set -euo pipefail
 
 HERE="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd -P "$HERE/../../.." && pwd)"
-RUST="$REPO/spike/rust-core/target/release/uraam-core"
+RUST="${URAAM_CORE_BIN:-$REPO/spike/rust-core/target/release/uraam-core}"
 RUNS="${RUNS:-31}"
 
 [[ -x "$RUST" ]] || { echo "missing Rust binary: $RUST (run cargo build --release)" >&2; exit 2; }

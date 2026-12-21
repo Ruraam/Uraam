@@ -15,7 +15,7 @@ set -uo pipefail
 
 HERE="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd -P "$HERE/../../.." && pwd)"
-RUST="$REPO/spike/rust-core/target/release/uraam-core"
+RUST="${URAAM_CORE_BIN:-$REPO/spike/rust-core/target/release/uraam-core}"
 UAD="$REPO/Configs/uad/uad_lists.json"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
