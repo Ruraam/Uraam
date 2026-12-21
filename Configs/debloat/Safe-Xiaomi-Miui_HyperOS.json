@@ -23,9 +23,6 @@
     "packageName": "com.miui.daemon"
     },
     {
-    "packageName": "com.miui.mishare.connectivity"
-    },
-    {
     "packageName": "com.miui.cloudservice"
     },
     {
@@ -33,12 +30,6 @@
     },
     {
     "packageName": "com.xiaomi.mipicks"
-    },
-    {
-    "packageName": "com.miui.guardprovider"
-    },
-    {
-    "packageName":"com.android.thememanager"
     },
     {
     "packageName": "com.miui.cleanmaster"
@@ -53,9 +44,6 @@
     "packageName": "com.miui.voiceassist"
     },
     {
-    "packageName":"com.xiaomi.joyose"
-    },
-    {
     "packageName": "com.mipay.wallet.in"
     },
     {
@@ -66,9 +54,6 @@
     },
     {
     "packageName": "com.xiaomi.calendar"
-    },
-    {
-    "packageName": "com.miui.gallery"
     },
     {
     "packageName": "com.miui.weather2"

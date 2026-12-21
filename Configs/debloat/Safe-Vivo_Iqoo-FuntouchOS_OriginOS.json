@@ -8,28 +8,10 @@
       "packageName": "com.vivo.appstore"
     },
     {
-      "packageName": "com.vivo.website"
-    },
-    {
-      "packageName": "com.vivo.game"
-    },
-    {
-      "packageName": "com.vivo.minigamecenter"
-    },
-    {
-      "packageName": "com.vivo.agent"
-    },
-    {
-      "packageName": "com.vivo.smartshot"
-    },
-    {
       "packageName": "com.vivo.weather"
     },
     {
       "packageName": "com.vivo.assistant"
-    },
-    {
-      "packageName": "com.bbk.account"
     },
     {
       "packageName": "com.bbk.cloud"

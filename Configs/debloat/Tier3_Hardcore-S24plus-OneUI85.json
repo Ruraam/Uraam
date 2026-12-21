@@ -1,6 +1,8 @@
 {
   "name": "Ruvomain Protocol T3",
   "description": "Tier 3 - Replacement Required (Advanced)",
+  "author": "Ruvyrom",
+  "version": "1.0",
   "createdDate": 1780047654302,
   "apps": [
         {
@@ -188,9 +190,6 @@
     },
     {
       "packageName": "com.android.wallpaperbackup"
-    },
-    {
-      "packageName": "com.android.calllogbackup"
     },
     {
       "packageName": "com.samsung.slsi.telephony.silentlogging"
