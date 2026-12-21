@@ -6,6 +6,7 @@
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CliInvocation {
     pub fixture: Option<String>,
+    pub adb: bool,
     pub command: String,
 }
 
@@ -15,6 +16,8 @@ pub enum CliError {
     ArgumentCount,
     /// `--fixture` without a value.
     FixtureValueMissing,
+    /// `--fixture` and `--adb` are mutually exclusive.
+    ConflictingSources,
 }
 
 impl CliError {
@@ -22,6 +25,7 @@ impl CliError {
         match self {
             CliError::ArgumentCount => "Expected exactly one API command. Use --help for usage.",
             CliError::FixtureValueMissing => "--fixture needs a value",
+            CliError::ConflictingSources => "--fixture and --adb are mutually exclusive",
         }
     }
 }
@@ -31,6 +35,7 @@ impl CliError {
 /// last value (documented Rust-only behaviour).
 pub fn parse(args: &[String]) -> Result<CliInvocation, CliError> {
     let mut fixture = None;
+    let mut adb = false;
     let mut rest = Vec::new();
     let mut index = 0;
     while index < args.len() {
@@ -42,6 +47,9 @@ pub fn parse(args: &[String]) -> Result<CliInvocation, CliError> {
         } else if let Some(value) = arg.strip_prefix("--fixture=") {
             fixture = Some(value.to_owned());
             index += 1;
+        } else if arg == "--adb" {
+            adb = true;
+            index += 1;
         } else {
             rest.push(arg.clone());
             index += 1;
@@ -50,8 +58,12 @@ pub fn parse(args: &[String]) -> Result<CliInvocation, CliError> {
     if rest.len() != 1 {
         return Err(CliError::ArgumentCount);
     }
+    if adb && fixture.is_some() {
+        return Err(CliError::ConflictingSources);
+    }
     Ok(CliInvocation {
         fixture,
+        adb,
         command: rest.remove(0),
     })
 }
@@ -70,6 +82,7 @@ mod tests {
             parse(&args(&["device-info"])),
             Ok(CliInvocation {
                 fixture: None,
+                adb: false,
                 command: "device-info".to_owned()
             })
         );
@@ -85,11 +98,28 @@ mod tests {
     }
 
     #[test]
+    fn adb_is_an_option_and_conflicts_with_fixture() {
+        assert_eq!(
+            parse(&args(&["--adb", "device-info"])),
+            Ok(CliInvocation {
+                fixture: None,
+                adb: true,
+                command: "device-info".to_owned()
+            })
+        );
+        assert_eq!(
+            parse(&args(&["--adb", "--fixture", "f", "device-info"])),
+            Err(CliError::ConflictingSources)
+        );
+    }
+
+    #[test]
     fn fixture_option_is_not_a_command() {
         assert_eq!(
             parse(&args(&["--fixture", "f.json", "list-packages"])),
             Ok(CliInvocation {
                 fixture: Some("f.json".to_owned()),
+                adb: false,
                 command: "list-packages".to_owned()
             })
         );
@@ -97,6 +127,7 @@ mod tests {
             parse(&args(&["list-packages", "--fixture=f.json"])),
             Ok(CliInvocation {
                 fixture: Some("f.json".to_owned()),
+                adb: false,
                 command: "list-packages".to_owned()
             })
         );
@@ -104,6 +135,7 @@ mod tests {
             parse(&args(&["--fixture", "a", "--fixture", "b", "device-info"])),
             Ok(CliInvocation {
                 fixture: Some("b".to_owned()),
+                adb: false,
                 command: "device-info".to_owned()
             })
         );

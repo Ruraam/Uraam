@@ -6,12 +6,16 @@
 //! Debian-installed DMI fallback of `device_brand` is host-specific and not
 //! part of the Android API contract; when no property is available the model
 //! is `Unknown device`.
+//!
+//! Properties are the closed [`DeviceProperty`] enum, never free strings.
+
+use crate::transport::DeviceProperty;
 
 /// `CURRENT_MODEL`: capitalized manufacturer, model and Android version.
-pub fn device_model<F: Fn(&str) -> String>(getprop: F) -> String {
-    let brand = getprop("ro.product.manufacturer");
-    let model = getprop("ro.product.model");
-    let android_version = getprop("ro.build.version.release");
+pub fn device_model<F: Fn(DeviceProperty) -> String>(getprop: F) -> String {
+    let brand = getprop(DeviceProperty::Manufacturer);
+    let model = getprop(DeviceProperty::Model);
+    let android_version = getprop(DeviceProperty::Release);
     if !brand.is_empty() || !model.is_empty() {
         let mut current = format!("{} {}", capitalize_first(&brand), model);
         if !android_version.is_empty() {
@@ -24,11 +28,11 @@ pub fn device_model<F: Fn(&str) -> String>(getprop: F) -> String {
 }
 
 /// Conservative OEM family from manufacturer and brand.
-pub fn oem_family<F: Fn(&str) -> String>(getprop: F) -> String {
+pub fn oem_family<F: Fn(DeviceProperty) -> String>(getprop: F) -> String {
     let identity = format!(
         "{} {}",
-        getprop("ro.product.manufacturer"),
-        getprop("ro.product.brand")
+        getprop(DeviceProperty::Manufacturer),
+        getprop(DeviceProperty::Brand)
     )
     .to_lowercase();
     let family = if identity.contains("samsung") {
@@ -81,24 +85,24 @@ pub fn oem_family<F: Fn(&str) -> String>(getprop: F) -> String {
 
 /// `(rom name, rom version)` exactly as the engine's `device_rom_info`
 /// prints `name|version`.
-pub fn rom_info<F: Fn(&str) -> String>(getprop: F) -> (String, String) {
+pub fn rom_info<F: Fn(DeviceProperty) -> String>(getprop: F) -> (String, String) {
     let family = oem_family(&getprop);
-    let oneui = getprop("ro.build.version.oneui");
-    let miui = getprop("ro.miui.ui.version.name");
-    let hyperos = getprop("ro.mi.os.version.name");
-    let oxygen = getprop("ro.oxygen.version");
-    let color = getprop("ro.build.version.opporom");
-    let realme = getprop("ro.build.version.realmeui");
-    let emui = getprop("ro.build.version.emui");
-    let harmony = getprop("hw_sc.build.platform.version");
-    let magic = getprop("ro.build.version.magic");
-    let zen = getprop("ro.build.version.zenui");
-    let myux = getprop("ro.build.version.myux");
-    let funtouch = getprop("ro.vivo.os.version");
-    let originos = getprop("ro.vivo.os.name");
-    let lineage = getprop("ro.lineage.version");
-    let nothing = getprop("ro.nothing.version");
-    let android_version = getprop("ro.build.version.release");
+    let oneui = getprop(DeviceProperty::OneUi);
+    let miui = getprop(DeviceProperty::Miui);
+    let hyperos = getprop(DeviceProperty::HyperOs);
+    let oxygen = getprop(DeviceProperty::Oxygen);
+    let color = getprop(DeviceProperty::ColorOs);
+    let realme = getprop(DeviceProperty::RealmeUi);
+    let emui = getprop(DeviceProperty::Emui);
+    let harmony = getprop(DeviceProperty::Harmony);
+    let magic = getprop(DeviceProperty::Magic);
+    let zen = getprop(DeviceProperty::ZenUi);
+    let myux = getprop(DeviceProperty::MyUx);
+    let funtouch = getprop(DeviceProperty::Funtouch);
+    let originos = getprop(DeviceProperty::OriginOs);
+    let lineage = getprop(DeviceProperty::Lineage);
+    let nothing = getprop(DeviceProperty::Nothing);
+    let android_version = getprop(DeviceProperty::Release);
 
     let mut rom = "Unknown ROM".to_owned();
     let mut version = String::new();
@@ -208,8 +212,8 @@ mod tests {
     struct Props(BTreeMap<String, String>);
 
     impl Props {
-        fn get(&self, key: &str) -> String {
-            self.0.get(key).cloned().unwrap_or_default()
+        fn get(&self, property: DeviceProperty) -> String {
+            self.0.get(property.key()).cloned().unwrap_or_default()
         }
     }
 

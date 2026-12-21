@@ -71,9 +71,8 @@ is also `unknown`.
 
 `protected_packages` is the only additive field. The GUI decoder ignores
 unknown keys and already accepts single-segment package identifiers, so it is
-unchanged. Until the separate Bash fix (PR #26) is merged, the differential
-against `main` normalizes this field and marks the single-segment scenarios as
-expected differences; against the fixed Bash oracle there is no divergence.
+unchanged. The Bash fix was merged as PR #26 (`main` `5921acf`), so the
+differential runs without any pre-merge normalization.
 
 ### package-info
 
@@ -110,6 +109,20 @@ Error payload: `{"status":"error","error":"<message>"}` only.
 | 5 | device data unavailable | inventory: `Android returned no reliable installed-package inventory.`; paths: `Android could not resolve this package or its APK paths exceeded the API limit.`, `Package is not installed for Android user 0, or Android returned an invalid APK path.` |
 | 6 | inventory size limit | `Android package inventory exceeds the API size limit; no partial inventory was returned.` |
 | 127 | jq missing | `{"status":"error","error":"jq is required"}` (no engine error path in Rust) |
+
+## Rust real-transport notes
+
+- `--adb` (the default when no fixture is configured) runs the fixed `adb`
+  program only, through the closed `DeviceCommand` whitelist. Discovery is
+  `adb devices` then `adb -s SERIAL get-state`.
+- The serial is validated before use and is never written to a log or report.
+- Per-command timeout: `URAAM_API_DEVICE_TIMEOUT`, same grammar as the Bash
+  API (default 5 s, maximum 30 s). Output ceilings are the same as below.
+- `URAAM_API_TIMING=1` prints `transport_us=<n>` on **stderr**; stdout is
+  unchanged.
+- Shizuku and root are not implemented. No new privilege path was requested.
+- `ENGINE_VERSION` mirrors `URAAM_VERSION` from `uraam.sh` until packaging
+  injects it.
 
 ## Size limits
 

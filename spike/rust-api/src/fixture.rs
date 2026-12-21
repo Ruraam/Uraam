@@ -16,7 +16,10 @@ use std::time::Duration;
 use serde_json::Value;
 
 use crate::limits::{CommandOutput, limit_or_default};
-use crate::transport::{Backend, Transport, TransportError, TransportKind, command_substitution};
+use crate::transport::{
+    Backend, DeviceCommand, DeviceProperty, Transport, TransportError, TransportKind,
+    command_substitution,
+};
 
 pub const DEFAULT_MAX_FIXTURE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_FIXTURE_BYTES: usize = 64 * 1024 * 1024;
@@ -172,8 +175,8 @@ impl Fixture {
 
     /// `$(getprop <prop>)`: status is ignored, trailing newlines are removed
     /// and NUL bytes are dropped like Bash command substitution.
-    pub fn getprop(&self, property: &str) -> String {
-        match self.run(&format!("getprop {property}")) {
+    pub fn getprop(&self, property: DeviceProperty) -> String {
+        match self.run(&DeviceCommand::GetProp(property)) {
             Ok(output) => command_substitution(&output.stdout),
             Err(_) => String::new(),
         }
@@ -189,11 +192,12 @@ impl Transport for Fixture {
         self.backend.as_ref()
     }
 
-    fn run(&self, command: &str) -> Result<CommandOutput, TransportError> {
+    fn run(&self, command: &DeviceCommand) -> Result<CommandOutput, TransportError> {
         if !self.latency.is_zero() {
             std::thread::sleep(self.latency);
         }
-        if let Some(queue) = self.sequences.borrow_mut().get_mut(command) {
+        let key = command.fixture_key();
+        if let Some(queue) = self.sequences.borrow_mut().get_mut(&key) {
             if queue.len() > 1 {
                 if let Some(response) = queue.pop_front() {
                     return response.into_result();
@@ -202,7 +206,7 @@ impl Transport for Fixture {
                 return response.clone().into_result();
             }
         }
-        match self.responses.get(command) {
+        match self.responses.get(&key) {
             Some(response) => response.clone().into_result(),
             None => Ok(CommandOutput {
                 status: 127,
@@ -314,6 +318,7 @@ impl std::error::Error for FixtureError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transport::{DeviceCommand, DeviceProperty, PackageListMode};
     use serde_json::json;
     use std::time::Instant;
 
@@ -327,7 +332,9 @@ mod tests {
         assert_eq!(fixture.engine_version(), "5.3.0");
         assert!(fixture.backend().is_none());
         assert_eq!(
-            fixture.run("anything").unwrap(),
+            fixture
+                .run(&DeviceCommand::GetProp(DeviceProperty::Model))
+                .unwrap(),
             CommandOutput {
                 status: 127,
                 stdout: String::new()
@@ -367,11 +374,18 @@ mod tests {
             }
         }));
         assert_eq!(
-            fixture.run("pm list packages --user 0").unwrap().stdout,
+            fixture
+                .run(&DeviceCommand::ListPackages(PackageListMode::All))
+                .unwrap()
+                .stdout,
             "package:a.b\n"
         );
         assert_eq!(
-            fixture.run("dumpsys package a.b").unwrap(),
+            fixture
+                .run(&DeviceCommand::PackageDump(
+                    uraam_core::package::PackageId::parse_api("a.b").unwrap()
+                ))
+                .unwrap(),
             CommandOutput {
                 status: 23,
                 stdout: String::new()
@@ -383,23 +397,26 @@ mod tests {
     fn sequences_pop_and_then_repeat_the_last_response() {
         let fixture = fixture(json!({
             "engine_version": "5.3.0",
-            "sequences": {"getprop x": [
+            "sequences": {"getprop ro.product.model": [
                 {"stdout": "A\n"},
                 {"stdout": "B\n"}
             ]}
         }));
-        assert_eq!(fixture.run("getprop x").unwrap().stdout, "A\n");
-        assert_eq!(fixture.run("getprop x").unwrap().stdout, "B\n");
-        assert_eq!(fixture.run("getprop x").unwrap().stdout, "B\n");
+        assert_eq!(fixture.getprop(DeviceProperty::Model), "A");
+        assert_eq!(fixture.getprop(DeviceProperty::Model), "B");
+        assert_eq!(fixture.getprop(DeviceProperty::Model), "B");
     }
 
     #[test]
     fn timeout_is_injectable() {
         let fixture = fixture(json!({
             "engine_version": "5.3.0",
-            "responses": {"cmd": {"timeout": true}}
+            "responses": {"getprop ro.product.model": {"timeout": true}}
         }));
-        assert_eq!(fixture.run("cmd"), Err(TransportError::Timeout));
+        assert_eq!(
+            fixture.run(&DeviceCommand::GetProp(DeviceProperty::Model)),
+            Err(TransportError::Timeout)
+        );
     }
 
     #[test]
@@ -407,10 +424,12 @@ mod tests {
         let fixture = fixture(json!({
             "engine_version": "5.3.0",
             "latency_ms": 5,
-            "responses": {"cmd": {"stdout": "x"}}
+            "responses": {"getprop ro.product.model": {"stdout": "x"}}
         }));
         let start = Instant::now();
-        fixture.run("cmd").unwrap();
+        fixture
+            .run(&DeviceCommand::GetProp(DeviceProperty::Model))
+            .unwrap();
         assert!(start.elapsed() >= Duration::from_millis(4));
     }
 
@@ -419,13 +438,13 @@ mod tests {
         let fixture = fixture(json!({
             "engine_version": "5.3.0",
             "responses": {
-                "getprop a": {"status": 1, "stdout": "value\n\n"},
-                "getprop b": {"status": 0, "stdout": "x\u{0}y\n"}
+                "getprop ro.product.model": {"status": 1, "stdout": "value\n\n"},
+                "getprop ro.product.brand": {"status": 0, "stdout": "x\u{0}y\n"}
             }
         }));
-        assert_eq!(fixture.getprop("a"), "value");
-        assert_eq!(fixture.getprop("b"), "xy");
-        assert_eq!(fixture.getprop("missing"), "");
+        assert_eq!(fixture.getprop(DeviceProperty::Model), "value");
+        assert_eq!(fixture.getprop(DeviceProperty::Brand), "xy");
+        assert_eq!(fixture.getprop(DeviceProperty::Nothing), "");
     }
 
     #[test]

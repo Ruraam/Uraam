@@ -796,8 +796,7 @@ fn deeply_nested_fixture_is_refused_cleanly() {
 fn sources_have_no_external_process_or_write_path() {
     const FORBIDDEN: &[&str] = &[
         "process::Command",
-        "Command::new",
-        "Command::",
+        "Command::new(",
         ".spawn(",
         "execve",
         "exec(",
@@ -815,16 +814,53 @@ fn sources_have_no_external_process_or_write_path() {
         "TcpStream",
         "UdpSocket",
     ];
+    // The ADB transport is the only module allowed to name a process API,
+    // and only for the fixed `adb` program. Everything else stays clean.
+    const PROCESS_TOKENS: &[&str] = &[
+        "process::Command",
+        "Command::new(",
+        ".spawn(",
+        "execve",
+        "exec(",
+        "fork(",
+        "popen",
+        "system(",
+    ];
     let source_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut checked = 0;
     for file in rust_files(&source_dir) {
         let text = fs::read_to_string(&file).expect("read source");
+        // Test modules may create mock scripts; the shipped code is what
+        // precedes #[cfg(test)].
+        let production = text.split("#[cfg(test)]").next().unwrap_or(&text);
+        let is_adb_transport =
+            file.file_name().and_then(|n| n.to_str()) == Some("transport_adb.rs");
         for needle in FORBIDDEN {
+            if is_adb_transport && PROCESS_TOKENS.contains(needle) {
+                continue;
+            }
             assert!(
-                !text.contains(needle),
+                !production.contains(needle),
                 "{} contains forbidden token {needle:?}",
                 file.display()
             );
+        }
+        if is_adb_transport {
+            // Exactly one program, named by a constant, with no shell.
+            assert_eq!(production.matches("Command::new(").count(), 1);
+            assert!(production.contains("run_program(std::path::Path::new(ADB)"));
+            for forbidden in [
+                "Command::new(\"sh\")",
+                ".arg(\"-c\")",
+                "shell=true",
+                "\"sh\"",
+                "\"-c\"",
+            ] {
+                assert!(
+                    !text.contains(forbidden),
+                    "transport contains {forbidden:?}"
+                );
+            }
         }
         checked += 1;
     }
