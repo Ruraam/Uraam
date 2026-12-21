@@ -49,7 +49,7 @@ api_device_package_list() {
     esac
     if ! printf '%s\n' "$raw" | tr -d '\r' | awk -v allow_empty="$allow_empty" '
         NF == 0 { next }
-        /^package:[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$/ { count++; next }
+        /^package:[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)*$/ { count++; next }
         { invalid = 1 }
         END { if (invalid || (!allow_empty && count == 0)) exit 1 }
     '; then
@@ -343,7 +343,7 @@ main() {
                 "${apk_paths[@]}"
             ;;
         list-packages)
-            local packages system_packages user_packages inventory_status
+            local packages system_packages user_packages inventory_status protected_packages
             packages="$(api_device_package_list active 2>/dev/null)" || {
                 inventory_status=$?
                 if (( inventory_status == 126 )); then
@@ -356,12 +356,20 @@ main() {
             # Classification is best-effort; missing subsets remain unknown.
             system_packages="$(api_device_package_list system 2>/dev/null || true)"
             user_packages="$(api_device_package_list user 2>/dev/null || true)"
+            # Protection is explicit in the payload: reserved or whitelisted
+            # identities are reported instead of being silently filtered.
+            protected_packages="$(while IFS= read -r pkg; do
+                [[ -n "$pkg" ]] || continue
+                is_whitelisted "$pkg" && printf '%s\n' "$pkg"
+            done <<< "$packages" | jq -Rsc 'split("\n") | map(select(length > 0))')"
             jq -n --arg backend "$EXEC_TYPE" --arg serial "$BACKEND_SERIAL" \
                 --argjson packages "$(printf '%s\n' "$packages" | jq -Rsc 'split("\n") | map(select(length > 0))')" \
                 --argjson system_packages "$(printf '%s\n' "$system_packages" | jq -Rsc 'split("\n") | map(select(length > 0))')" \
                 --argjson user_packages "$(printf '%s\n' "$user_packages" | jq -Rsc 'split("\n") | map(select(length > 0))')" \
+                --argjson protected_packages "$protected_packages" \
                 '($packages | map(. as $p | {key:$p,value:(if (($system_packages | index($p)) != null and ($user_packages | index($p)) == null) then "system" elif (($user_packages | index($p)) != null and ($system_packages | index($p)) == null) then "user" else "unknown" end)}) | from_entries) as $types |
                  {status:"ok",backend:$backend,serial:(if $serial == "" then null else $serial end),user:0,count:($packages|length),packages:$packages,package_types:$types,
+                  protected_packages:$protected_packages,
                   classification_available:([$types[] | select(. == "unknown")] | length == 0),
                   system_count:([$types[] | select(. == "system")] | length),
                   user_count:([$types[] | select(. == "user")] | length),

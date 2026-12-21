@@ -156,6 +156,11 @@ SAFETY_PACKAGE_PATTERNS=(
 is_whitelisted() {
     local target="$1"
     local safe_pkg pattern
+    # A single-segment name is an Android framework identity, not an app
+    # identifier: it can appear in the real package inventory (for example
+    # "android") but is always reserved. Profiles cannot name it (their
+    # grammar requires a dot), and it can never be selected or mutated.
+    [[ "$target" == *.* ]] || return 0
     for safe_pkg in "${SAFETY_WHITELIST[@]}"; do
         [[ "$safe_pkg" == "$target" ]] && return 0
     done
@@ -939,7 +944,7 @@ device_package_list() {
     esac
     if ! printf '%s\n' "$raw" | tr -d '\r' | awk -v allow_empty="$allow_empty" '
         NF == 0 { next }
-        /^package:[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$/ { count++; next }
+        /^package:[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)*$/ { count++; next }
         { invalid = 1 }
         END { if (invalid || (!allow_empty && count == 0)) exit 1 }
     '; then
