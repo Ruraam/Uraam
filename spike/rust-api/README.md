@@ -130,15 +130,15 @@ committed and unchanged by the builds.
 ROOT mock `su`/`getprop`/`pm`/`dumpsys`) and through `uraam-api-rs`, comparing
 parsed JSON and exit codes.
 
-- Against the fixed Bash oracle (PR #26): **130/130 same exit code and same
+- Against the fixed Bash oracle (PR #26): **131/131 same exit code and same
   parsed body, 0 divergence**, including SHIZUKU scenarios run as `nobody`.
-- Against `main` with `URAAM_ALLOW_PRE_MERGE=1` (no SHIZUKU): 127 cases,
-  125 match, **2 expected** single-segment differences, 0 unexpected.
+- Against `main` with `URAAM_ALLOW_PRE_MERGE=1` (no SHIZUKU): 128 cases,
+  125 match, **3 expected** single-segment differences, 0 unexpected.
 - Cases: ADB/ROOT/SHIZUKU, valid/empty/malformed inventory, single-segment and
-  mixed inventory, subset failures, both-subset classification, exact size
-  boundaries and overflows, timeouts, partial failures, failed dumpsys,
-  absent vs empty sections, invalid IDs, mutating/unknown commands, zero/two
-  arguments, help, and deterministic fuzz.
+  mixed inventory, an anonymized real S24+ inventory, subset failures,
+  both-subset classification, exact size boundaries and overflows, timeouts,
+  partial failures, failed dumpsys, absent vs empty sections, invalid IDs,
+  mutating/unknown commands, zero/two arguments, help, and deterministic fuzz.
 
 The policy-core differential (`../../rust-core/differential/policy_diff.sh`)
 is also green against the fixed engine (1 414 protection, 302+302 risk, 31

@@ -500,6 +500,19 @@ def scenarios():
     add("two arguments", ["device-info", "extra"])
     add("help", ["--help"], compare="help")
 
+    anonymized = Path(__file__).resolve().parent / "fixtures" / "real-inventory-anonymized.txt"
+    if anonymized.exists():
+        add(
+            "list-packages anonymized real inventory",
+            ["list-packages"],
+            responses={
+                "pm list packages --user 0": {"stdout": anonymized.read_text(encoding="utf-8")},
+                "pm list packages -s --user 0": {"stdout": "package:android\n"},
+                "pm list packages -3 --user 0": {"stdout": ""},
+            },
+            pre_merge=True,
+        )
+
     # Fuzz: deterministic mutations of dumpsys and getprop text.
     rng = random.Random(20261221)
     alphabet = "<>&'\"\\\u0000\u0001\n\r\t é%$[]{}"
