@@ -74,6 +74,8 @@ LOGR_DIR="$USER_DATA_DIR/Logs/restore"
 REPO_OWNER="Ruraam"
 REPO_NAME="Uraam"
 REPO_URL="https://github.com/${REPO_OWNER}/${REPO_NAME}"
+# Keep the invocation arguments so the updater can restart with the same ones.
+URAAM_ORIGINAL_ARGS=("$@")
 EXEC_TYPE=""
 CURRENT_MODEL=""
 LOGFILE=""
@@ -1614,6 +1616,122 @@ offer_local_deb_update() {
     "${installer_cmd[@]}" install -y "$local_deb"
 }
 
+# ---------------------------------------------------------------------------
+# Update provenance and atomic replacement
+# ---------------------------------------------------------------------------
+sha256_file() {
+    local file="$1"
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum -- "$file" | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 -- "$file" | awk '{print $1}'
+    else
+        return 1
+    fi
+}
+
+# The manifest is published in the same release as the assets. It proves
+# integrity against corruption or a truncated download, not authenticity:
+# whoever can replace the asset can replace the checksum too. A signature with
+# an out-of-band key is a separate maintainer decision.
+checksum_for_asset() {
+    local manifest="$1" asset="$2"
+    awk -v asset="$asset" '
+        $2 == asset || $2 == "*" asset { print $1; found = 1; exit }
+        END { exit !found }
+    ' "$manifest"
+}
+
+verify_sha256() {
+    local file="$1" expected="$2" actual
+    actual="$(sha256_file "$file")" || return 1
+    [[ -n "$expected" && "$actual" == "$expected" ]]
+}
+
+as_root() {
+    if [[ "$(id -u)" -eq 0 ]]; then
+        "$@"
+    elif command -v sudo >/dev/null 2>&1; then
+        sudo "$@"
+    elif command -v doas >/dev/null 2>&1; then
+        doas "$@"
+    else
+        return 1
+    fi
+}
+
+# Single rename used by the transactional replacement below. Tests override
+# this function to inject a failure between the two renames.
+replace_file() {
+    local source="$1" target="$2"
+    if [[ -w "$(dirname "$target")" ]]; then
+        mv -f -- "$source" "$target"
+    else
+        as_root mv -f -- "$source" "$target"
+    fi
+}
+
+install_staged_file() {
+    local source="$1" mode="$2" target="$3"
+    if [[ -w "$(dirname "$target")" ]]; then
+        install -m "$mode" -- "$source" "$target"
+    else
+        as_root install -m "$mode" -- "$source" "$target"
+    fi
+}
+
+# Replace the UAD metadata and the engine together. Both files are staged next
+# to their targets (so each rename is atomic) and the previous state is
+# restored if the second replacement fails.
+install_update_pair() {
+    local script_source="$1" script_target="$2" metadata_source="$3" metadata_target="$4"
+    local script_dir metadata_dir script_new metadata_new script_old metadata_old
+    local had_metadata=0
+
+    script_dir="$(dirname "$script_target")"
+    metadata_dir="$(dirname "$metadata_target")"
+    script_new="$script_dir/.uraam-new-script.$$"
+    metadata_new="$metadata_dir/.uraam-new-metadata.$$"
+    script_old="$script_dir/.uraam-old-script.$$"
+    metadata_old="$metadata_dir/.uraam-old-metadata.$$"
+
+    [[ -d "$metadata_dir" ]] || as_root mkdir -p "$metadata_dir" || return 1
+
+    install_staged_file "$script_source" 0755 "$script_new" || return 1
+    if ! install_staged_file "$metadata_source" 0644 "$metadata_new"; then
+        as_root rm -f -- "$script_new"
+        return 1
+    fi
+    if ! as_root cp -p -- "$script_target" "$script_old"; then
+        as_root rm -f -- "$script_new" "$metadata_new"
+        return 1
+    fi
+    if [[ -e "$metadata_target" ]]; then
+        had_metadata=1
+        if ! as_root cp -p -- "$metadata_target" "$metadata_old"; then
+            as_root rm -f -- "$script_new" "$metadata_new" "$script_old"
+            return 1
+        fi
+    fi
+
+    if ! replace_file "$metadata_new" "$metadata_target"; then
+        as_root rm -f -- "$script_new" "$script_old" "$metadata_old"
+        return 1
+    fi
+    if ! replace_file "$script_new" "$script_target"; then
+        if (( had_metadata )); then
+            replace_file "$metadata_old" "$metadata_target" ||
+                err "Rollback of the UAD metadata failed; restore it manually from $metadata_old."
+        else
+            as_root rm -f -- "$metadata_target"
+        fi
+        as_root rm -f -- "$script_new" "$script_old"
+        err "Engine replacement failed; the previous script and metadata were restored."
+        return 1
+    fi
+    as_root rm -f -- "$script_old" "$metadata_old"
+}
+
 update_uraam() {
     show_logo
     msg "${BLUE}========================================${NC}"
@@ -1624,10 +1742,9 @@ update_uraam() {
     command -v curl >/dev/null 2>&1 || { err "curl is required."; return 1; }
     command -v jq >/dev/null 2>&1 || { err "jq is required."; return 1; }
 
-    local target_bin="$SOURCE" latest_tag remote_ver raw_base raw_url metadata_url
+    local target_bin="$SOURCE" latest_tag remote_ver release_base bundle_name
     local metadata_target="$URAAM_SHARE_DIR/Configs/uad/uad_lists.json"
-    local metadata_dir="$URAAM_SHARE_DIR/Configs/uad"
-    local tmp_file tmp_metadata
+    local manifest archive extract_dir tmp_file tmp_metadata expected
 
     latest_tag="$(resolve_latest_release_tag)" || {
         err "Unable to resolve the latest release tag (no GitHub API, account or token is used)."
@@ -1642,69 +1759,89 @@ update_uraam() {
         fi
         return 0
     fi
-    raw_base="https://raw.githubusercontent.com/${REPO_OWNER}/${REPO_NAME}/${latest_tag}"
-    raw_url="${raw_base}/uraam.sh"
-    metadata_url="${raw_base}/Configs/uad/uad_lists.json"
+    release_base="${REPO_URL}/releases/download/${latest_tag}"
+    bundle_name="uraam-source_${remote_ver}.tar.gz"
     info "Updating from ${URAAM_VERSION} to ${remote_ver} (${latest_tag})."
 
-    tmp_file="$(mktemp)" || return 1
-    tmp_metadata="$(mktemp)" || { rm -f "$tmp_file"; return 1; }
+    manifest="$(mktemp)" || return 1
+    archive="$(mktemp "${TMPDIR:-/tmp}/uraam-source.XXXXXX.tar.gz")" || { rm -f "$manifest"; return 1; }
+    if ! curl -fL --retry 2 --connect-timeout 15 --max-time 180 "$release_base/SHA256SUMS" -o "$manifest"; then
+        rm -f "$manifest" "$archive"
+        err "Cannot download the published SHA-256 manifest; current installation was not changed."
+        return 1
+    fi
+    if ! curl -fL --retry 2 --connect-timeout 15 --max-time 180 "$release_base/$bundle_name" -o "$archive"; then
+        rm -f "$manifest" "$archive"
+        err "Source bundle download failed; current installation was not changed."
+        return 1
+    fi
+    if ! expected="$(checksum_for_asset "$manifest" "$bundle_name")"; then
+        rm -f "$manifest" "$archive"
+        err "The release publishes no SHA-256 for ${bundle_name}; refusing to update."
+        return 1
+    fi
+    rm -f "$manifest"
+    if ! verify_sha256 "$archive" "$expected"; then
+        rm -f "$archive"
+        err "SHA-256 mismatch for ${bundle_name}; current installation was not changed."
+        return 1
+    fi
 
-    if ! curl -fL --retry 2 --connect-timeout 15 --max-time 180 "$raw_url" -o "$tmp_file"; then
-        rm -f "$tmp_file" "$tmp_metadata"
-        err "Script download failed; current installation was not changed."
+    extract_dir="$(mktemp -d)" || { rm -f "$archive"; return 1; }
+    if ! tar -xzf "$archive" -C "$extract_dir" --strip-components=1; then
+        rm -f "$archive"; rm -rf "$extract_dir"
+        err "Downloaded source bundle is not a valid archive; current installation was not changed."
         return 1
     fi
-    if ! curl -fL --retry 2 --connect-timeout 15 --max-time 180 "$metadata_url" -o "$tmp_metadata"; then
-        rm -f "$tmp_file" "$tmp_metadata"
-        err "UAD-NG metadata download failed; current installation was not changed."
+    rm -f "$archive"
+    tmp_file="$extract_dir/uraam.sh"
+    tmp_metadata="$extract_dir/Configs/uad/uad_lists.json"
+    if [[ ! -s "$tmp_file" || ! -r "$tmp_metadata" ]]; then
+        rm -rf "$extract_dir"
+        err "Source bundle is incomplete; current installation was not changed."
         return 1
     fi
-    bash -n "$tmp_file" || {
-        rm -f "$tmp_file" "$tmp_metadata"
+    if ! bash -n "$tmp_file"; then
+        rm -rf "$extract_dir"
         err "Downloaded script has a Bash syntax error; current installation was not changed."
         return 1
-    }
-    jq -e 'type == "object" and length > 0 and all(.[]; (.removal == "Recommended" or .removal == "Advanced" or .removal == "Expert" or .removal == "Unsafe") and (.description | type == "string") and (.list | type == "string"))' "$tmp_metadata" >/dev/null || {
-        rm -f "$tmp_file" "$tmp_metadata"
+    fi
+    if ! jq -e 'type == "object" and length > 0 and all(.[]; (.removal == "Recommended" or .removal == "Advanced" or .removal == "Expert" or .removal == "Unsafe") and (.description | type == "string") and (.list | type == "string"))' "$tmp_metadata" >/dev/null; then
+        rm -rf "$extract_dir"
         err "Downloaded UAD-NG metadata failed validation; current installation was not changed."
-        return 1
-    }
-
-    if [[ -w "$metadata_dir" || -w "$(dirname "$metadata_dir")" ]]; then
-        if ! mkdir -p "$metadata_dir" ||
-            ! install -m 0644 "$tmp_metadata" "$metadata_target" ||
-            ! install -m 0755 "$tmp_file" "$target_bin"; then
-            rm -f "$tmp_file" "$tmp_metadata"
-            err "Could not install the script and UAD metadata."
-            return 1
-        fi
-    elif command -v sudo >/dev/null 2>&1; then
-        if ! sudo mkdir -p "$metadata_dir" ||
-            ! sudo install -m 0644 "$tmp_metadata" "$metadata_target" ||
-            ! sudo install -m 0755 "$tmp_file" "$target_bin"; then
-            rm -f "$tmp_file" "$tmp_metadata"
-            err "Could not install the script and UAD metadata."
-            return 1
-        fi
-    elif command -v doas >/dev/null 2>&1; then
-        if ! doas mkdir -p "$metadata_dir" ||
-            ! doas install -m 0644 "$tmp_metadata" "$metadata_target" ||
-            ! doas install -m 0755 "$tmp_file" "$target_bin"; then
-            rm -f "$tmp_file" "$tmp_metadata"
-            err "Could not install the script and UAD metadata."
-            return 1
-        fi
-    else
-        rm -f "$tmp_file" "$tmp_metadata"
-        err "Root privileges are required to update this installation."
         return 1
     fi
 
-    rm -f "$tmp_file" "$tmp_metadata"
+    if ! install_update_pair "$tmp_file" "$target_bin" "$tmp_metadata" "$metadata_target"; then
+        rm -rf "$extract_dir"
+        return 1
+    fi
+    rm -rf "$extract_dir"
     ok "URAAM script and UAD-NG metadata updated."
-    read -r -p "Press Enter to restart..."
-    exec "$target_bin" "$@"
+    read -r -p "Press Enter to restart..." || true
+    exec "$target_bin" "${URAAM_ORIGINAL_ARGS[@]}"
+}
+
+# Download a release asset and verify it against the release SHA256SUMS.
+verify_release_asset() {
+    local tag="$1" asset="$2" file="$3" manifest expected
+    manifest="$(mktemp)" || return 1
+    if ! curl -fL --retry 2 --connect-timeout 15 --max-time 180 \
+        "${REPO_URL}/releases/download/${tag}/SHA256SUMS" -o "$manifest"; then
+        rm -f "$manifest"
+        err "Cannot download the published SHA-256 manifest; refusing to install an unverified package."
+        return 1
+    fi
+    if ! expected="$(checksum_for_asset "$manifest" "$asset")"; then
+        rm -f "$manifest"
+        err "The release publishes no SHA-256 for ${asset}; refusing to install it."
+        return 1
+    fi
+    rm -f "$manifest"
+    if ! verify_sha256 "$file" "$expected"; then
+        err "SHA-256 mismatch for ${asset}; the package was not installed."
+        return 1
+    fi
 }
 
 check_and_update() {
@@ -1759,6 +1896,11 @@ check_and_update() {
     if ! dpkg-deb --info "$tmp_deb" >/dev/null 2>&1; then
         rm -f "$tmp_deb"
         err "Downloaded file is not a valid Debian package."
+        return 1
+    fi
+    if ! verify_release_asset "$latest_tag" "$deb_name" "$tmp_deb"; then
+        rm -f "$tmp_deb"
+        if offer_local_deb_update; then pause; return 0; fi
         return 1
     fi
     if sudo apt-get install -y "$tmp_deb"; then

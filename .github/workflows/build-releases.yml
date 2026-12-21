@@ -112,6 +112,19 @@ jobs:
           dpkg-deb --contents "$TERMUX_DEB" | grep -Fq "/data/data/com.termux/files/usr/share/uraam/Configs/uad/uad_lists.json"
           dpkg-deb --contents "$TERMUX_DEB" | grep -Fq "/data/data/com.termux/files/usr/share/uraam/Configs/debloat/"
 
+      - name: Build source bundle and SHA-256 manifest
+        run: |
+          VERSION="${{ steps.get_version.outputs.VERSION }}"
+          SRC_DIR="uraam-source_${VERSION}"
+          mkdir -p "$SRC_DIR/GUI" "$SRC_DIR/Configs" "$SRC_DIR/assets"
+          cp uraam.sh uraam-api.sh uraam-gui "$SRC_DIR/"
+          cp GUI/main.py GUI/api_protocol.py GUI/bridge_process.py GUI/theme.css "$SRC_DIR/GUI/"
+          cp -r Configs/uad Configs/debloat "$SRC_DIR/Configs/"
+          cp assets/uraam_logo.svg "$SRC_DIR/assets/"
+          tar -czf "${SRC_DIR}.tar.gz" "$SRC_DIR"
+          sha256sum uraam-debian_*.deb uraam-termux_*.deb "${SRC_DIR}.tar.gz" > SHA256SUMS
+          cat SHA256SUMS
+
       - name: Upload DEB Assets to Release
         if: github.event_name == 'release'
         uses: softprops/action-gh-release@v2
@@ -119,5 +132,7 @@ jobs:
           files: |
             uraam-debian_*.deb
             uraam-termux_*.deb
+            uraam-source_*.tar.gz
+            SHA256SUMS
           fail_on_unmatched_files: true
           overwrite_files: true

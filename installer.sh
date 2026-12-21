@@ -188,6 +188,46 @@ installed_deb_version() {
     done
 }
 
+sha256_file() {
+    local file="$1"
+    if have_command sha256sum; then
+        sha256sum -- "$file" | awk '{print $1}'
+    elif have_command shasum; then
+        shasum -a 256 -- "$file" | awk '{print $1}'
+    else
+        return 1
+    fi
+}
+
+# A checksum published beside the asset proves integrity, not authenticity:
+# whoever can replace the asset can replace the manifest too. A signature with
+# an out-of-band key is a separate maintainer decision.
+checksum_for_asset() {
+    local manifest="$1" asset="$2"
+    awk -v asset="$asset" '
+        $2 == asset || $2 == "*" asset { print $1; found = 1; exit }
+        END { exit !found }
+    ' "$manifest"
+}
+
+verify_sha256() {
+    local file="$1" expected="$2" actual
+    actual="$(sha256_file "$file")" || return 1
+    [[ -n "$expected" && "$actual" == "$expected" ]]
+}
+
+as_root() {
+    if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
+        "$@"
+    elif have_command sudo; then
+        sudo "$@"
+    elif have_command doas; then
+        doas "$@"
+    else
+        return 1
+    fi
+}
+
 run_as_root() {
     if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
         "$@"
@@ -371,23 +411,79 @@ check_dependencies() {
 # ------------------------------------------------------------------------------
 # Source payload (engine, UAD-NG catalogue, curated profiles, GUI)
 # ------------------------------------------------------------------------------
+install_local_payload() {
+    local source="$1" dest="$2"
+    if [[ -d "$source" ]]; then
+        cp -a -- "$source/." "$dest/"
+    elif [[ -f "$source" ]]; then
+        tar -xzf "$source" -C "$dest" --strip-components=1 2>/dev/null || {
+            log_error "Local payload is not a valid archive: $source"
+            return 1
+        }
+    else
+        log_error "Local payload not found: $source"
+        return 1
+    fi
+}
+
+# Fetch the pinned release source bundle and verify its published SHA-256
+# before using it. URAAM_LOCAL_PAYLOAD=<dir|tar.gz> is the offline path; its
+# provenance is the user's responsibility.
 download_source_payload() {
-    local dest="$1" archive
+    local dest="$1" latest_tag remote_ver release_base bundle_name
+    local manifest archive expected
     [[ -n "$dest" && -d "$dest" ]] || return 1
-    archive="$(mktemp "${TMPDIR:-/tmp}/uraam-payload.XXXXXX.tar.gz")" || return 1
-    log_info "Downloading URAAM payload..."
-    if ! curl --fail --location --silent --show-error --retry 2 --connect-timeout 15 \
-        "$SOURCE_ARCHIVE_URL" -o "$archive"; then
+
+    if [[ -n "${URAAM_LOCAL_PAYLOAD:-}" ]]; then
+        log_info "Using local URAAM payload: ${URAAM_LOCAL_PAYLOAD}"
+        install_local_payload "$URAAM_LOCAL_PAYLOAD" "$dest" || return 1
+    else
+        latest_tag="$(resolve_latest_release_tag)" || {
+            log_error "Unable to resolve the latest URAAM release (no GitHub API is used)."
+            log_info "Use URAAM_LOCAL_PAYLOAD=<dir|tar.gz> or a local .deb instead."
+            return 1
+        }
+        remote_ver="${latest_tag#v}"
+        release_base="${REPO_URL}/releases/download/${latest_tag}"
+        bundle_name="uraam-source_${remote_ver}.tar.gz"
+
+        manifest="$(mktemp "${TMPDIR:-/tmp}/uraam-sums.XXXXXX")" || return 1
+        archive="$(mktemp "${TMPDIR:-/tmp}/uraam-source.XXXXXX.tar.gz")" || {
+            rm -f -- "$manifest"
+            return 1
+        }
+        log_info "Downloading URAAM payload (${latest_tag})..."
+        if ! curl --fail --location --silent --show-error --retry 2 --connect-timeout 15 \
+            --max-time 180 "${release_base}/SHA256SUMS" -o "$manifest"; then
+            rm -f -- "$manifest" "$archive"
+            log_error "Cannot download the published SHA-256 manifest; no installation was performed."
+            return 1
+        fi
+        if ! curl --fail --location --silent --show-error --retry 2 --connect-timeout 15 \
+            --max-time 180 "${release_base}/${bundle_name}" -o "$archive"; then
+            rm -f -- "$manifest" "$archive"
+            log_error "URAAM payload download failed; no installation was performed."
+            return 1
+        fi
+        if ! expected="$(checksum_for_asset "$manifest" "$bundle_name")"; then
+            rm -f -- "$manifest" "$archive"
+            log_error "The release publishes no SHA-256 for ${bundle_name}; refusing to install."
+            return 1
+        fi
+        rm -f -- "$manifest"
+        if ! verify_sha256 "$archive" "$expected"; then
+            rm -f -- "$archive"
+            log_error "SHA-256 mismatch for ${bundle_name}; no installation was performed."
+            return 1
+        fi
+        if ! tar -xzf "$archive" -C "$dest" --strip-components=1 2>/dev/null; then
+            rm -f -- "$archive"
+            log_error "Downloaded URAAM payload is not a valid archive."
+            return 1
+        fi
         rm -f -- "$archive"
-        log_error "Unable to download the URAAM payload from ${SOURCE_ARCHIVE_URL}."
-        return 1
     fi
-    if ! tar -xzf "$archive" -C "$dest" --strip-components=1 2>/dev/null; then
-        rm -f -- "$archive"
-        log_error "Downloaded URAAM payload is not a valid archive."
-        return 1
-    fi
-    rm -f -- "$archive"
+
     if [[ ! -s "$dest/uraam.sh" || ! -r "$dest/Configs/uad/uad_lists.json" ]]; then
         log_error "URAAM payload is incomplete (engine or UAD-NG catalogue missing)."
         return 1
@@ -636,6 +732,28 @@ offer_local_deb_install() {
     install_deb_package "$local_deb"
 }
 
+# Download a release asset and verify it against the release SHA256SUMS.
+verify_release_asset() {
+    local tag="$1" asset="$2" file="$3" manifest expected
+    manifest="$(mktemp "${TMPDIR:-/tmp}/uraam-sums.XXXXXX")" || return 1
+    if ! curl --fail --location --silent --show-error --retry 2 --connect-timeout 15 \
+        --max-time 180 "${REPO_URL}/releases/download/${tag}/SHA256SUMS" -o "$manifest"; then
+        rm -f -- "$manifest"
+        log_error "Cannot download the published SHA-256 manifest; refusing to install an unverified package."
+        return 1
+    fi
+    if ! expected="$(checksum_for_asset "$manifest" "$asset")"; then
+        rm -f -- "$manifest"
+        log_error "The release publishes no SHA-256 for ${asset}; refusing to install it."
+        return 1
+    fi
+    rm -f -- "$manifest"
+    if ! verify_sha256 "$file" "$expected"; then
+        log_error "SHA-256 mismatch for ${asset}; the package was not installed."
+        return 1
+    fi
+}
+
 deb_uraam() {
     show_logo
 
@@ -719,6 +837,16 @@ deb_uraam() {
     if ! have_command dpkg-deb || ! dpkg-deb --info "$tmp_deb" >/dev/null 2>&1; then
         rm -f -- "$tmp_deb"
         log_error "Corrupted package control headers; the installed version was not changed."
+        pause_menu
+        return 1
+    fi
+
+    if ! verify_release_asset "$latest_tag" "$deb_name" "$tmp_deb"; then
+        rm -f -- "$tmp_deb"
+        if offer_local_deb_install; then
+            pause_menu
+            return 0
+        fi
         pause_menu
         return 1
     fi

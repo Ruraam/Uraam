@@ -30,24 +30,38 @@ mkdir -p "$PAYLOAD_TREE/Uraam-audit/assets"
 cp "$ROOT/assets/uraam_logo.svg" "$PAYLOAD_TREE/Uraam-audit/assets/"
 PAYLOAD_ARCHIVE="$TMP_DIR/payload.tar.gz"
 tar -czf "$PAYLOAD_ARCHIVE" -C "$PAYLOAD_TREE" Uraam-audit
-export PAYLOAD_ARCHIVE
+PAYLOAD_SHA="$(sha256sum "$PAYLOAD_ARCHIVE" | awk '{print $1}')"
+export PAYLOAD_ARCHIVE PAYLOAD_SHA
 
 MOCKBIN="$TMP_DIR/mockbin"
 mkdir -p "$MOCKBIN"
 cat > "$MOCKBIN/curl" <<'MOCK'
 #!/usr/bin/env bash
-out="" url=""
+write_out="" out="" url=""
 while (($#)); do
     case "$1" in
-        -o) out="$2"; shift 2 ;;
+        -w|--write-out) write_out="$2"; shift 2 ;;
+        --write-out=*) write_out="${1#*=}"; shift ;;
+        -o|--output) out="$2"; shift 2 ;;
+        --output=*) out="${1#*=}"; shift ;;
         --*) shift ;;
         -*) shift ;;
         *) url="$1"; shift ;;
     esac
 done
-[[ -n "$out" ]] || { printf 'mock curl: no output path\n' >&2; exit 2; }
 case "$url" in
-    *codeload.github.com*|*tar.gz*) cp -- "$PAYLOAD_ARCHIVE" "$out" ;;
+    */releases/latest)
+        effective="https://github.com/Ruraam/Uraam/releases/tag/${MOCK_RELEASE_TAG:-v5.2.0}"
+        if [[ "$write_out" == *url_effective* ]]; then printf '%s' "$effective"; else printf '%s\n' "$effective"; fi
+        ;;
+    */SHA256SUMS)
+        [[ -n "$out" ]] || exit 2
+        printf '%s  uraam-source_5.2.0.tar.gz\n' "$PAYLOAD_SHA" > "$out"
+        ;;
+    */uraam-source_*.tar.gz)
+        [[ -n "$out" ]] || exit 2
+        cp -- "$PAYLOAD_ARCHIVE" "$out"
+        ;;
     *) printf 'mock curl: unexpected URL: %s\n' "$url" >&2; exit 2 ;;
 esac
 MOCK

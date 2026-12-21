@@ -125,6 +125,19 @@ It does not back up app data, APK files, account state, settings, photos or firm
 - Keep the logs and restoration JSON until you are satisfied with the result.
 - If an operation was interrupted or timed out, reconcile it before starting another destructive batch.
 
+## Update provenance and checksums
+
+URAAM resolves the latest release through the stable `releases/latest` redirect and downloads assets by deterministic name. It never needs a GitHub account, token or API quota.
+
+Before installing a package or replacing the engine, URAAM verifies the downloaded file against the `SHA256SUMS` manifest published with the same release:
+
+- a **matching checksum** proves the file is the one the release intended to publish, and protects against truncation or corruption;
+- it does **not** prove authenticity: whoever can replace a release asset can also replace its checksum. A cryptographic signature verified with an out-of-band public key would be required for that, and is a separate maintainer decision.
+
+Engine and UAD-NG metadata are staged next to their targets and replaced transactionally; if the second replacement fails, the previous files are restored. Downgrades are refused using Debian version ordering.
+
+If the network or the manifest is unavailable, the existing installation is left unchanged. On Debian-like systems, a `.deb` provided by the user (`URAAM_LOCAL_DEB`) can always be installed offline. Standalone payloads can be supplied with `URAAM_LOCAL_PAYLOAD=<dir|tar.gz>`; their provenance is then the user's responsibility.
+
 ## Test coverage and limitations
 
 CI covers Bash syntax, ShellCheck errors, pinned UAD-NG metadata validation, mocked preview/Dry-run behavior and mocked abrupt-process recovery. These tests do not replace physical-device testing across ADB, root and Shizuku, Android versions, OEM firmware, host operating systems or unusual transport failures.
