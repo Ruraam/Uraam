@@ -36,13 +36,7 @@ Termux may ask for shared-storage access. Grant it only if you want URAAM to acc
 
 ### macOS
 
-Install Android platform-tools and GNU coreutils:
-
-```bash
-brew install android-platform-tools coreutils jq curl
-```
-
-Homebrew's GNU timeout is normally named `gtimeout`. The exclusive `flock` requirement applies to destructive debloat apply; if it is unavailable, URAAM refuses to proceed with that operation.
+Not officially supported. URAAM requires Bash 4 or newer and `flock` for the exclusive apply lock; macOS ships Bash 3.2 and no `flock` by default. A Homebrew setup (`bash`, `flock`, `coreutils`, `android-platform-tools`, `jq`, `curl`) may work for best-effort use, but the project does not test it.
 
 ### Other Linux / WSL
 
@@ -163,7 +157,7 @@ The dashboard prints the resolved paths. See [Architecture](Architecture.md#data
 - **ADB shows no device:** check platform-tools, cable/data mode, USB permissions and the selected serial.
 - **Wireless connection fails:** re-enable Wireless debugging, pair again using the current code and port, and check that both devices share a trusted network.
 - **Shizuku backend unavailable:** start Shizuku and verify `rish -c id` in the same Termux environment.
-- **Timeout utility unavailable:** install GNU coreutils. On macOS, try `gtimeout`; URAAM probes compatibility before sending a device command.
+- **Timeout utility unavailable:** install GNU coreutils. URAAM probes the `timeout` implementation before sending any device command.
 - **Apply refuses because flock is missing:** install util-linux (or provide a compatible `flock`). Do not bypass the lock.
 - **An interrupted operation is reported:** read [Safety and Recovery](Safety-and-Recovery.md#interrupted-operation-recovery). Do not delete the journal blindly.
 - **Inventory is rejected:** reconnect the backend and retry. URAAM deliberately refuses empty, malformed or partial package inventories.

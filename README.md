@@ -74,13 +74,15 @@ Remove or disable unwanted Android apps for user 0 without flashing firmware or 
 
 ## Screenshots
 
-<!-- Maintainers: add real screenshots under assets/screenshots/ when available.
-Suggested views: Linux CLI dashboard, Termux dashboard, UAD-NG preview/dry-run,
-and GTK4 device inventory. Redact device serials, IP addresses and personal data.
-Use descriptive alt text and indicate the tested version and environment.
-Do not depict unimplemented GUI package-changing operations. -->
+| Termux interface | Wireless ADB |
+|---|---|
+| <img src="assets/uraam-termux.jpg" alt="URAAM running in Termux" width="340"> | <img src="assets/uraam-wireless.jpg" alt="URAAM wireless ADB helper" width="340"> |
 
-Screenshots of the CLI and experimental desktop frontend will be added from real device tests.
+| Main menu (Termux) | Linux desktop |
+|---|---|
+| <img src="assets/menu_termux.jpg" alt="URAAM main menu in Termux" width="340"> | <img src="assets/uraam_linux.png" alt="URAAM on a Linux desktop" width="340"> |
+
+These are existing project captures: the version, device and theme may differ from the current release. The optional GTK4 frontend is read-only (device and package inventory).
 
 ## Supported environments
 
@@ -89,7 +91,7 @@ Screenshots of the CLI and experimental desktop frontend will be added from real
 | Android with Termux | ADB, Shizuku (`rish`), or local root | Termux storage permission may be requested |
 | Linux desktop | ADB, local root where configured | Debian/Ubuntu packages and standalone installation are provided |
 | WSL | ADB to a reachable Android device | USB passthrough/ADB transport must be configured separately |
-| macOS | ADB | Install Android platform-tools and GNU coreutils (`gtimeout`) |
+| macOS | Not supported | Best effort only: URAAM needs Bash 4+ and `flock`, which macOS does not provide by default. Use Linux, WSL or Termux. |
 | Other Linux distributions | ADB; root backend where available | Install the required host tools manually if the installer cannot resolve them |
 
 URAAM manages Android **user 0** package state. It does not modify Android system partitions or flash firmware. Backend availability and Android permission behavior vary by device and OS release.
