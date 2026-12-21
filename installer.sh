@@ -18,6 +18,10 @@ BRANCH="main"
 REPO_URL="https://github.com/${REPO_OWNER}/${REPO_NAME}"
 API_URL="https://api.github.com/repos/${REPO_OWNER}/${REPO_NAME}/releases/latest"
 RAW_SCRIPT_URL="https://raw.githubusercontent.com/${REPO_OWNER}/${REPO_NAME}/${BRANCH}/uraam.sh"
+SOURCE_ARCHIVE_URL="https://codeload.github.com/${REPO_OWNER}/${REPO_NAME}/tar.gz/refs/heads/${BRANCH}"
+TERMUX_DEFAULT_PREFIX="/data/data/com.termux/files/usr"
+# Sandbox override used by the layout tests; empty in normal installations.
+INSTALL_ROOT="${URAAM_INSTALL_ROOT:-}"
 
 # ------------------------------------------------------------------------------
 # UIStyles & TrueColor Palette
@@ -149,6 +153,24 @@ run_as_root() {
 # ------------------------------------------------------------------------------
 is_termux() {
     [[ -d /data/data/com.termux ]] || [[ "${PREFIX:-}" == *"/com.termux"* ]]
+}
+
+# Absolute destinations honour URAAM_INSTALL_ROOT so layout tests can install
+# into a throwaway directory without touching the host system.
+linux_prefix() {
+    printf '%s\n' "${INSTALL_ROOT}/usr/local"
+}
+
+termux_prefix() {
+    printf '%s\n' "${INSTALL_ROOT}${PREFIX:-$TERMUX_DEFAULT_PREFIX}"
+}
+
+install_prefix() {
+    if [[ "$IS_TERMUX" == true ]]; then
+        termux_prefix
+    else
+        linux_prefix
+    fi
 }
 
 is_debian_like() {
@@ -294,6 +316,75 @@ check_dependencies() {
 }
 
 # ------------------------------------------------------------------------------
+# Source payload (engine, UAD-NG catalogue, curated profiles, GUI)
+# ------------------------------------------------------------------------------
+download_source_payload() {
+    local dest="$1" archive
+    [[ -n "$dest" && -d "$dest" ]] || return 1
+    archive="$(mktemp "${TMPDIR:-/tmp}/uraam-payload.XXXXXX.tar.gz")" || return 1
+    log_info "Downloading URAAM payload..."
+    if ! curl --fail --location --silent --show-error --retry 2 --connect-timeout 15 \
+        "$SOURCE_ARCHIVE_URL" -o "$archive"; then
+        rm -f -- "$archive"
+        log_error "Unable to download the URAAM payload from ${SOURCE_ARCHIVE_URL}."
+        return 1
+    fi
+    if ! tar -xzf "$archive" -C "$dest" --strip-components=1 2>/dev/null; then
+        rm -f -- "$archive"
+        log_error "Downloaded URAAM payload is not a valid archive."
+        return 1
+    fi
+    rm -f -- "$archive"
+    if [[ ! -s "$dest/uraam.sh" || ! -r "$dest/Configs/uad/uad_lists.json" ]]; then
+        log_error "URAAM payload is incomplete (engine or UAD-NG catalogue missing)."
+        return 1
+    fi
+}
+
+validate_source_payload() {
+    local payload="$1"
+    [[ -s "$payload/uraam.sh" ]] || {
+        log_error "URAAM engine is missing from the payload."
+        return 1
+    }
+    head -n 1 "$payload/uraam.sh" | grep -q '^#!/.*bash' || {
+        log_error "URAAM engine has no Bash shebang."
+        return 1
+    }
+    bash -n "$payload/uraam.sh" || {
+        log_error "URAAM engine has a Bash syntax error."
+        return 1
+    }
+    have_command jq || {
+        log_error "jq is required to validate the UAD-NG catalogue."
+        return 1
+    }
+    jq -e 'type == "object" and length > 0' "$payload/Configs/uad/uad_lists.json" >/dev/null 2>&1 || {
+        log_error "Bundled UAD-NG catalogue is missing or invalid."
+        return 1
+    }
+    compgen -G "$payload/Configs/debloat/*.json" >/dev/null || {
+        log_error "No curated debloat profile is present in the payload."
+        return 1
+    }
+}
+
+install_share_payload() {
+    local payload="$1" share_dir="$2" file
+    run_as_root install -d "$share_dir/Configs/uad" "$share_dir/Configs/debloat" || return 1
+    run_as_root install -m 0644 "$payload/Configs/uad/uad_lists.json" \
+        "$share_dir/Configs/uad/uad_lists.json" || return 1
+    if [[ -r "$payload/Configs/uad/source.json" ]]; then
+        run_as_root install -m 0644 "$payload/Configs/uad/source.json" \
+            "$share_dir/Configs/uad/source.json" || return 1
+    fi
+    for file in "$payload"/Configs/debloat/*.json; do
+        [[ -f "$file" ]] || continue
+        run_as_root install -m 0644 "$file" "$share_dir/Configs/debloat/$(basename "$file")" || return 1
+    done
+}
+
+# ------------------------------------------------------------------------------
 # Optional Linux desktop integration
 # ------------------------------------------------------------------------------
 gui_dependencies() {
@@ -321,31 +412,31 @@ register_deb_gui() {
 }
 
 install_standalone_gui() {
-    local tmp_dir base_url
-    [[ "$IS_TERMUX" == true ]] && return 1
+    local payload_dir="${1:-}" tmp_dir="" prefix share_dir launcher
+    [[ "$IS_TERMUX" == true ]] && { log_warn "URAAM Desktop is not available inside Termux."; return 1; }
     gui_dependencies || return 1
-    tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/uraam-gui.XXXXXX")" || return 1
-    base_url="https://raw.githubusercontent.com/${REPO_OWNER}/${REPO_NAME}/${BRANCH}"
-    log_info "Downloading URAAM Desktop components..."
-    if ! curl --fail --location --silent --show-error --retry 2 --connect-timeout 15 "$base_url/uraam.sh" -o "$tmp_dir/uraam.sh" ||
-       ! curl --fail --location --silent --show-error --retry 2 --connect-timeout 15 "$base_url/uraam-api.sh" -o "$tmp_dir/uraam-api.sh" ||
-       ! curl --fail --location --silent --show-error --retry 2 --connect-timeout 15 "$base_url/uraam-gui" -o "$tmp_dir/uraam-gui" ||
-       ! curl --fail --location --silent --show-error --retry 2 --connect-timeout 15 "$base_url/GUI/main.py" -o "$tmp_dir/main.py" ||
-       ! curl --fail --location --silent --show-error --retry 2 --connect-timeout 15 "$base_url/GUI/api_protocol.py" -o "$tmp_dir/api_protocol.py" ||
-       ! curl --fail --location --silent --show-error --retry 2 --connect-timeout 15 "$base_url/GUI/bridge_process.py" -o "$tmp_dir/bridge_process.py" ||
-       ! curl --fail --location --silent --show-error --retry 2 --connect-timeout 15 "$base_url/GUI/theme.css" -o "$tmp_dir/theme.css" ||
-       ! curl --fail --location --silent --show-error --retry 2 --connect-timeout 15 "$base_url/assets/uraam_logo.svg" -o "$tmp_dir/uraam.svg"; then
-        rm -rf -- "$tmp_dir"; log_error "Unable to download all desktop components."; return 1
+    prefix="$(linux_prefix)"
+    share_dir="$prefix/share/uraam"
+
+    if [[ -z "$payload_dir" ]]; then
+        tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/uraam-gui.XXXXXX")" || return 1
+        payload_dir="$tmp_dir"
+        if ! download_source_payload "$payload_dir" || ! validate_source_payload "$payload_dir"; then
+            rm -rf -- "$tmp_dir"
+            return 1
+        fi
     fi
-    if ! bash -n "$tmp_dir/uraam.sh" || ! bash -n "$tmp_dir/uraam-api.sh" || ! bash -n "$tmp_dir/uraam-gui" || ! python3 -m py_compile "$tmp_dir/main.py" "$tmp_dir/api_protocol.py" "$tmp_dir/bridge_process.py" || ! grep -q '<svg' "$tmp_dir/uraam.svg"; then
-        rm -rf -- "$tmp_dir"; log_error "Desktop component validation failed."; return 1
+
+    log_info "Installing URAAM Desktop components..."
+    if ! bash -n "$payload_dir/uraam-api.sh" ||
+        ! python3 -m py_compile "$payload_dir/GUI/main.py" "$payload_dir/GUI/api_protocol.py" "$payload_dir/GUI/bridge_process.py" ||
+        ! grep -q '<svg' "$payload_dir/assets/uraam_logo.svg" 2>/dev/null; then
+        [[ -n "$tmp_dir" ]] && rm -rf -- "$tmp_dir"
+        log_error "Desktop component validation failed."
+        return 1
     fi
-    mkdir -p "$tmp_dir/GUI" || { rm -rf -- "$tmp_dir"; return 1; }
-    mv "$tmp_dir/main.py" "$tmp_dir/GUI/main.py"
-    mv "$tmp_dir/api_protocol.py" "$tmp_dir/GUI/api_protocol.py"
-    mv "$tmp_dir/bridge_process.py" "$tmp_dir/GUI/bridge_process.py"
-    mv "$tmp_dir/theme.css" "$tmp_dir/GUI/theme.css"
-    cat > "$tmp_dir/uraam.desktop" <<'EOF'
+
+    cat > "${payload_dir}/uraam.desktop" <<'EOF'
 [Desktop Entry]
 Type=Application
 Name=URAAM Desktop
@@ -358,29 +449,41 @@ Terminal=false
 Categories=Utility;System;
 StartupWMClass=org.ruraam.uraam
 EOF
-    if ! run_as_root install -d /usr/local/share/uraam/GUI /usr/local/bin /usr/local/share/applications /usr/local/share/icons/hicolor/scalable/apps; then
-        rm -rf -- "$tmp_dir"; return 1
-    fi
-    if ! run_as_root install -m 0755 "$tmp_dir/uraam.sh" /usr/local/share/uraam/uraam.sh ||
-       ! run_as_root install -m 0644 "$tmp_dir/uraam-api.sh" /usr/local/share/uraam/uraam-api.sh ||
-       ! run_as_root install -m 0644 "$tmp_dir/GUI/main.py" /usr/local/share/uraam/GUI/main.py ||
-       ! run_as_root install -m 0644 "$tmp_dir/GUI/api_protocol.py" /usr/local/share/uraam/GUI/api_protocol.py ||
-       ! run_as_root install -m 0644 "$tmp_dir/GUI/bridge_process.py" /usr/local/share/uraam/GUI/bridge_process.py ||
-       ! run_as_root install -m 0644 "$tmp_dir/GUI/theme.css" /usr/local/share/uraam/GUI/theme.css ||
-       ! run_as_root install -m 0644 "$tmp_dir/uraam.svg" /usr/local/share/icons/hicolor/scalable/apps/uraam.svg ||
-       ! run_as_root install -m 0644 "$tmp_dir/uraam.desktop" /usr/local/share/applications/uraam.desktop; then
-        rm -rf -- "$tmp_dir"; return 1
-    fi
-    cat > "$tmp_dir/uraam-gui" <<'EOF'
+
+    launcher="$(mktemp "${TMPDIR:-/tmp}/uraam-gui-launcher.XXXXXX")" || {
+        [[ -n "$tmp_dir" ]] && rm -rf -- "$tmp_dir"
+        return 1
+    }
+    cat > "$launcher" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
-exec python3 /usr/local/share/uraam/GUI/main.py "$@"
+exec python3 "$share_dir/GUI/main.py" "\$@"
 EOF
-    if ! run_as_root install -m 0755 "$tmp_dir/uraam-gui" /usr/local/bin/uraam-gui; then rm -rf -- "$tmp_dir"; return 1; fi
-    run_as_root chmod 0755 /usr/local/share/uraam/uraam-api.sh || true
-    have_command update-desktop-database && run_as_root update-desktop-database /usr/local/share/applications >/dev/null 2>&1 || true
-    have_command gtk-update-icon-cache && run_as_root gtk-update-icon-cache -q -t -f /usr/local/share/icons/hicolor >/dev/null 2>&1 || true
-    rm -rf -- "$tmp_dir"
+
+    if ! run_as_root install -d "$share_dir/GUI" "$prefix/bin" \
+        "$prefix/share/applications" "$prefix/share/icons/hicolor/scalable/apps"; then
+        rm -f -- "$launcher"; [[ -n "$tmp_dir" ]] && rm -rf -- "$tmp_dir"
+        return 1
+    fi
+    if ! run_as_root install -m 0755 "$payload_dir/uraam.sh" "$share_dir/uraam.sh" ||
+        ! run_as_root install -m 0644 "$payload_dir/uraam-api.sh" "$share_dir/uraam-api.sh" ||
+        ! run_as_root install -m 0644 "$payload_dir/GUI/main.py" "$share_dir/GUI/main.py" ||
+        ! run_as_root install -m 0644 "$payload_dir/GUI/api_protocol.py" "$share_dir/GUI/api_protocol.py" ||
+        ! run_as_root install -m 0644 "$payload_dir/GUI/bridge_process.py" "$share_dir/GUI/bridge_process.py" ||
+        ! run_as_root install -m 0644 "$payload_dir/GUI/theme.css" "$share_dir/GUI/theme.css" ||
+        ! run_as_root install -m 0644 "$payload_dir/assets/uraam_logo.svg" "$prefix/share/icons/hicolor/scalable/apps/uraam.svg" ||
+        ! run_as_root install -m 0644 "$payload_dir/uraam.desktop" "$prefix/share/applications/uraam.desktop" ||
+        ! run_as_root install -m 0755 "$launcher" "$prefix/bin/uraam-gui" ||
+        ! install_share_payload "$payload_dir" "$share_dir"; then
+        rm -f -- "$launcher"; [[ -n "$tmp_dir" ]] && rm -rf -- "$tmp_dir"
+        log_error "URAAM Desktop installation failed."
+        return 1
+    fi
+    rm -f -- "$launcher"
+    run_as_root chmod 0755 "$share_dir/uraam-api.sh" || true
+    have_command update-desktop-database && run_as_root update-desktop-database "$prefix/share/applications" >/dev/null 2>&1 || true
+    have_command gtk-update-icon-cache && run_as_root gtk-update-icon-cache -q -t -f "$prefix/share/icons/hicolor" >/dev/null 2>&1 || true
+    [[ -n "$tmp_dir" ]] && rm -rf -- "$tmp_dir"
     log_success "URAAM Desktop installed. Find it in the applications menu or run uraam-gui."
 }
 
@@ -392,60 +495,42 @@ standalone_uraam() {
     log_step "${BOLD}URAAM Standalone Engine Installation${NC}"
     printf '\n'
 
-    if ! confirm_yes "Download and deploy latest URAAM binary?"; then
+    if ! confirm_yes "Download and deploy latest URAAM engine?"; then
         log_warn "Installation cancelled by user."
         pause_menu
         return 0
     fi
 
-    local target_bin target_dir tmp_file
-    if [[ "$IS_TERMUX" == true || ( -n "${PREFIX:-}" && "${PREFIX}" == *"/com.termux"* ) ]]; then
-        target_bin="${PREFIX}/bin/uraam"
-    else
-        target_bin="/usr/local/bin/uraam"
-    fi
-    target_dir="$(dirname "$target_bin")"
+    local target_bin prefix share_dir payload_dir
+    prefix="$(install_prefix)"
+    target_bin="$prefix/bin/uraam"
+    share_dir="$prefix/share/uraam"
 
-    tmp_file="$(mktemp "${TMPDIR:-/tmp}/uraam.XXXXXX")" || {
+    payload_dir="$(mktemp -d "${TMPDIR:-/tmp}/uraam-payload.XXXXXX")" || {
         log_error "Failed to allocate temporary memory pointer."
         return 1
     }
-
-    printf '\n'
-    log_info "Fetching binary from ${DIM}${RAW_SCRIPT_URL}${NC}"
-    if ! curl --fail --location --silent --show-error --retry 2 --connect-timeout 15 "$RAW_SCRIPT_URL" -o "$tmp_file"; then
-        rm -f -- "$tmp_file"
-        log_error "Network error during script extraction."
+    if ! download_source_payload "$payload_dir" || ! validate_source_payload "$payload_dir"; then
+        rm -rf -- "$payload_dir"
         pause_menu
         return 1
     fi
 
-    if [[ ! -s "$tmp_file" ]] || ! head -n 1 "$tmp_file" | grep -q '^#!/.*bash'; then
-        rm -f -- "$tmp_file"
-        log_error "Integrity check failed: Not an executable bash binary."
+    if ! run_as_root install -d "$(dirname "$target_bin")" ||
+        ! install_share_payload "$payload_dir" "$share_dir" ||
+        ! run_as_root install -m 0755 "$payload_dir/uraam.sh" "$target_bin"; then
+        rm -rf -- "$payload_dir"
+        log_error "Installation failed; no working URAAM executable was deployed."
         pause_menu
         return 1
     fi
-
-    if ! bash -n "$tmp_file"; then
-        rm -f -- "$tmp_file"
-        log_error "Integrity check failed: Syntax tree malformed."
-        pause_menu
-        return 1
-    fi
-
-    if ! run_as_root mkdir -p "$target_dir" || ! run_as_root install -m 0755 "$tmp_file" "$target_bin"; then
-        rm -f -- "$tmp_file"
-        log_error "Failed to link binary into [${target_bin}]."
-        pause_menu
-        return 1
-    fi
-    rm -f -- "$tmp_file"
 
     log_success "URAAM successfully installed to ${BOLD}${target_bin}${NC}"
     if [[ "$IS_TERMUX" != true ]] && confirm_yes "Install optional URAAM Desktop (GTK4 GUI)?"; then
-        install_standalone_gui || log_warn "URAAM CLI remains installed; desktop integration was not completed."
+        install_standalone_gui "$payload_dir" ||
+            log_warn "URAAM CLI remains installed; desktop integration was not completed."
     fi
+    rm -rf -- "$payload_dir"
 
     if [[ "$IS_TERMUX" == true && ! -f "$HOME/.shortcuts/URAAM" ]]; then
         printf '\n'
@@ -595,20 +680,37 @@ uninstall_uraam() {
 
     printf '\n'
     if [[ "$IS_TERMUX" == true ]]; then
-        have_command dpkg && dpkg -r uraam-termux 2>/dev/null || true
-        rm -f -- "${PREFIX}/bin/uraam"
+        local prefix
+        prefix="$(termux_prefix)"
+        # The Termux package is named uraam, not uraam-termux.
+        if have_command dpkg &&
+            dpkg-query -W -f='${Status}' uraam 2>/dev/null | grep -q 'install ok installed'; then
+            dpkg -r uraam 2>/dev/null || true
+        fi
+        rm -f -- "$prefix/bin/uraam"
+        rm -rf -- "$prefix/share/uraam"
         rm -f -- "$HOME/.shortcuts/URAAM"
     else
-        if is_debian_like && is_installed_via_deb; then
-            run_as_root apt-get remove -y uraam uraam-debian 2>/dev/null || true
+        local package_name prefix
+        local -a installed_packages=()
+        prefix="$(linux_prefix)"
+        if is_debian_like && have_command dpkg-query; then
+            for package_name in uraam uraam-debian; do
+                if dpkg-query -W -f='${Status}' "$package_name" 2>/dev/null | grep -q 'install ok installed'; then
+                    installed_packages+=("$package_name")
+                fi
+            done
         fi
-        if [[ -e /usr/local/bin/uraam ]]; then
-            run_as_root rm -f -- /usr/local/bin/uraam || return 1
+        if ((${#installed_packages[@]} > 0)); then
+            run_as_root apt-get remove -y "${installed_packages[@]}" 2>/dev/null || true
         fi
-        run_as_root rm -f -- /usr/local/bin/uraam-gui /usr/local/share/applications/uraam.desktop /usr/local/share/icons/hicolor/scalable/apps/uraam.svg || return 1
-        run_as_root rm -rf -- /usr/local/share/uraam || return 1
-        have_command update-desktop-database && run_as_root update-desktop-database /usr/local/share/applications >/dev/null 2>&1 || true
-        have_command gtk-update-icon-cache && run_as_root gtk-update-icon-cache -q -t -f /usr/local/share/icons/hicolor >/dev/null 2>&1 || true
+        if [[ -e "$prefix/bin/uraam" ]]; then
+            run_as_root rm -f -- "$prefix/bin/uraam" || return 1
+        fi
+        run_as_root rm -f -- "$prefix/bin/uraam-gui" "$prefix/share/applications/uraam.desktop" "$prefix/share/icons/hicolor/scalable/apps/uraam.svg" || return 1
+        run_as_root rm -rf -- "$prefix/share/uraam" || return 1
+        have_command update-desktop-database && run_as_root update-desktop-database "$prefix/share/applications" >/dev/null 2>&1 || true
+        have_command gtk-update-icon-cache && run_as_root gtk-update-icon-cache -q -t -f "$prefix/share/icons/hicolor" >/dev/null 2>&1 || true
     fi
 
     log_success "URAAM executable system hooks successfully removed."
@@ -663,4 +765,6 @@ main() {
     show_menu
 }
 
-main "$@"
+if [[ "${URAAM_INSTALLER_TESTING:-0}" != "1" ]]; then
+    main "$@"
+fi

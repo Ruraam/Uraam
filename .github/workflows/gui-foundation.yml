@@ -64,9 +64,9 @@ jobs:
       - name: Verify standalone GTK frontend bundle
         run: |
           for module in main.py api_protocol.py bridge_process.py theme.css; do
-            grep -Fq "\"\$base_url/GUI/$module\" -o \"\$tmp_dir/$module\"" installer.sh
-            grep -Fq "\"\$tmp_dir/GUI/$module\" /usr/local/share/uraam/GUI/$module" installer.sh
+            grep -Fq "\"\$payload_dir/GUI/$module\" \"\$share_dir/GUI/$module\"" installer.sh
           done
+          grep -Fq 'install_share_payload "$payload_dir" "$share_dir"' installer.sh
 
       - name: Validate Python syntax and GTK4 bindings
         run: |
@@ -104,6 +104,8 @@ jobs:
           dpkg-deb --contents "${PKG_DIR}.deb" | grep -q '/usr/share/uraam/GUI/api_protocol.py'
           dpkg-deb --contents "${PKG_DIR}.deb" | grep -q '/usr/share/uraam/GUI/bridge_process.py'
           dpkg-deb --contents "${PKG_DIR}.deb" | grep -q '/usr/share/uraam/GUI/theme.css'
+          dpkg-deb --contents "${PKG_DIR}.deb" | grep -q '/usr/share/uraam/Configs/uad/uad_lists.json'
+          dpkg-deb --contents "${PKG_DIR}.deb" | grep -q '/usr/share/uraam/Configs/debloat/'
           dpkg-deb --contents "${PKG_DIR}.deb" | grep -q '/usr/share/applications/uraam.desktop'
           dpkg-deb --contents "${PKG_DIR}.deb" | grep -q '/usr/share/icons/hicolor/scalable/apps/uraam.svg'
       - name: Test Debian install and uninstall lifecycle
