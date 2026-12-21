@@ -46,18 +46,22 @@ jobs:
           bash -n tests/test-installer-layouts.sh
           bash -n tests/test-release-resolution.sh
           bash -n tests/test-install-restore-safety.sh
+          bash -n tests/test-inventory-single-segment.sh
           python3 -m py_compile tests/validate_uad_metadata.py
           python3 -m py_compile scripts/validate-debloat-json.py
           python3 -m py_compile tests/test-validate-debloat-json.py
 
       - name: Run ShellCheck
-        run: shellcheck --severity=error uraam.sh installer.sh tests/test-preview-dry-run.sh tests/test-interrupted-process.sh tests/test-installer-layouts.sh tests/test-release-resolution.sh tests/test-install-restore-safety.sh
+        run: shellcheck --severity=error uraam.sh installer.sh tests/test-preview-dry-run.sh tests/test-interrupted-process.sh tests/test-installer-layouts.sh tests/test-release-resolution.sh tests/test-install-restore-safety.sh tests/test-inventory-single-segment.sh
 
       - name: Validate bundled UAD-NG metadata
         run: python3 tests/validate_uad_metadata.py
 
       - name: Test offline debloat-profile validation
         run: python3 tests/test-validate-debloat-json.py
+
+      - name: Test single-segment inventory identities
+        run: bash tests/test-inventory-single-segment.sh
 
       - name: Test preview and dry-run safety
         run: bash tests/test-preview-dry-run.sh
