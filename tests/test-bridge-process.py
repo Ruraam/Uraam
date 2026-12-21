@@ -2392,5 +2392,72 @@ class AsyncRequestCoalescingTests(unittest.TestCase):
 
 
 
+class EngineVersionCardTests(unittest.TestCase):
+    """The engine card only ever shows the validated API payload version."""
+
+    class _Label:
+        def __init__(self):
+            self.text = ""
+
+        def set_text(self, value):
+            self.text = value
+
+    def _window(self):
+        window = type("WindowState", (), {})()
+        window._device_generation = 0
+        window._device_identity = None
+        window.status_label = self._Label()
+        window.device_card = object()
+        window.backend_card = object()
+        window.rom_card = object()
+        window.version_card = object()
+        window.calls = {}
+        window._reset_package_views = lambda _message: None
+
+        def replace_card(_card, title, value, detail):
+            window.calls[title] = (value, detail)
+
+        window._replace_card = replace_card
+        return window
+
+    def _version(self, window, payload, error=None):
+        window.calls.pop("URAAM engine", None)
+        uraam_gui.UraamWindow._show_device(window, payload, error)
+        return window.calls.get("URAAM engine")
+
+    def test_version_comes_from_the_payload_and_is_never_hardcoded(self):
+        window = self._window()
+        connected = {
+            "status": "connected", "backend": "adb", "serial": "device-123",
+            "model": "Pixel", "oem": "google", "rom": {"name": "Android", "version": "15"},
+        }
+        self.assertEqual(self._version(window, {**connected, "version": "9.9.9"})[0], "9.9.9")
+        self.assertEqual(self._version(window, {**connected, "version": "5.3.0-rc1"})[0], "5.3.0-rc1")
+        # Disconnecting after a successful read returns to the neutral state.
+        self.assertEqual(self._version(window, {"status": "disconnected"})[0], "\u2014")
+
+    def test_invalid_versions_display_a_neutral_placeholder(self):
+        window = self._window()
+        connected = {
+            "status": "connected", "backend": "adb", "serial": "device-123",
+            "model": "Pixel", "oem": "google", "rom": {"name": "Android", "version": "15"},
+        }
+        for payload in (
+            connected,
+            {**connected, "version": None},
+            {**connected, "version": 5399},
+            {**connected, "version": "5.3"},
+            {**connected, "version": "v5.3.0"},
+            {**connected, "version": "<b>5.3.0</b>"},
+            {**connected, "version": "5.3.0\x00"},
+            {**connected, "version": "5.3.0\u202e"},
+            {**connected, "version": "5.3.0 " + "x" * 70},
+        ):
+            self.assertEqual(self._version(window, payload)[0], "\u2014", payload)
+
+    def test_bridge_failure_displays_a_neutral_unavailable_state(self):
+        window = self._window()
+        self.assertEqual(self._version(window, {}, "bridge crashed")[0], "Unavailable")
+
 if __name__ == "__main__":
     unittest.main()

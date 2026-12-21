@@ -42,7 +42,7 @@ Connected device:
 ```json
 {
   "status": "connected",
-  "version": "5.1.0",
+  "version": "5.3.0",
   "backend": "ADB",
   "serial": "DEVICE-SERIAL",
   "model": "Manufacturer Model (Android 15)",

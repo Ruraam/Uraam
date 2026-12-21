@@ -25,6 +25,7 @@ from api_protocol import (
     decode_api_response,
     device_identity,
     device_matches_request,
+    display_engine_version,
     inventory_matches_device,
     package_detail_payload_matches,
     package_detail_request_is_current,
@@ -332,7 +333,7 @@ class UraamWindow(Gtk.ApplicationWindow):
         self.device_card = self._make_card("Device", "Waiting for device", "Android device identity")
         self.backend_card = self._make_card("Connection", "Not detected", "ADB · Root · Shizuku")
         self.rom_card = self._make_card("System", "—", "ROM and Android version")
-        self.version_card = self._make_card("URAAM engine", "5.1.0", "Bash engine · GTK4 frontend")
+        self.version_card = self._make_card("URAAM engine", "—", "Bash engine · GTK4 frontend")
         grid.attach(self.device_card, 0, 0, 1, 1)
         grid.attach(self.backend_card, 1, 0, 1, 1)
         grid.attach(self.rom_card, 0, 1, 1, 1)
@@ -769,7 +770,7 @@ class UraamWindow(Gtk.ApplicationWindow):
             self._replace_card(self.device_card, "Device", "No device connected", "Connect via ADB, Root or Shizuku")
             self._replace_card(self.backend_card, "Connection", "Not detected", "ADB · Root · Shizuku")
             self._replace_card(self.rom_card, "System", "—", "Waiting for device information")
-            self._replace_card(self.version_card, "URAAM engine", "5.1.0", "Bash engine · GTK4 frontend")
+            self._replace_card(self.version_card, "URAAM engine", "—", "Bash engine · GTK4 frontend")
             self._reset_package_views("No connected device; package data is not available.")
             return
         identity = (str(payload.get("backend") or "unknown"), str(payload.get("serial") or "local"))
@@ -792,7 +793,7 @@ class UraamWindow(Gtk.ApplicationWindow):
             f"Version: {rom.get('version', 'unknown')}"
         )
         self._replace_card(
-            self.version_card, "URAAM engine", payload.get("version", "5.1.0"),
+            self.version_card, "URAAM engine", display_engine_version(payload),
             "Bash engine · GTK4 frontend"
         )
 

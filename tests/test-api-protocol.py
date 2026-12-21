@@ -15,6 +15,7 @@ from api_protocol import (
     decode_api_response,
     device_identity,
     device_matches_request,
+    display_engine_version,
     inventory_matches_device,
     package_detail_payload_matches,
     package_detail_request_is_current,
@@ -24,6 +25,30 @@ from api_protocol import (
 
 
 class ApiProtocolTests(unittest.TestCase):
+    def test_engine_version_accepts_strict_semantic_versions(self):
+        for value in ("5.3.0", "9.9.9", "5.3.0-rc1", "5.3.0+deb13", "5.3.0~beta", "123.456.789"):
+            self.assertEqual(display_engine_version({"version": value}), value)
+
+    def test_engine_version_is_neutral_when_absent_or_not_a_string(self):
+        for payload in ({}, {"version": None}, {"version": 5399}, {"version": ["5.3.0"]}, None, "5.3.0"):
+            self.assertEqual(display_engine_version(payload), "\u2014")
+
+    def test_engine_version_rejects_malformed_values(self):
+        for value in ("", "5.3", "v5.3.0", "5.3.0 ", " 5.3.0", "5.3.0\n", "5.3.0/1", "5..0", "5.3.0.1 "):
+            self.assertEqual(display_engine_version({"version": value}), "\u2014", value)
+
+    def test_engine_version_rejects_markup_and_control_characters(self):
+        for value in (
+            "<b>5.3.0</b>",
+            "5.3.0<script>",
+            "5.3.0\x00",
+            "5.3.0\x07",
+            "5.3.0\u202e",
+            "5.3.0\u200b",
+            "5.3.0 " + "x" * 70,
+        ):
+            self.assertEqual(display_engine_version({"version": value}), "\u2014", repr(value))
+
     def test_accepts_success_inventory_object(self):
         payload = (
             '{"status":"ok","backend":"adb","serial":"device-123","user":0,'

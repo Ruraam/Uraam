@@ -360,6 +360,14 @@ def main() -> int:
             raise AssertionError("The applications view was not constructed")
         if window.package_detail_name.get_text() != "Select an application":
             raise AssertionError("The package inspector was not initialized")
+        version_value = (
+            window.version_card.get_child().get_first_child().get_next_sibling()
+        )
+        if version_value.get_text() != "\u2014":
+            raise AssertionError(
+                "The engine version card did not start in the neutral state: "
+                f"{version_value.get_text()!r}"
+            )
 
         # Stress the current metadata rendering path with the protocol's
         # maximum component count. This checks GTK construction/layout work

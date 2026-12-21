@@ -2,6 +2,32 @@
 
 All notable URAAM changes are documented here.
 
+## [5.3.0] - 2026-12-21
+
+### Added
+- Validate every debloat profile offline against the bundled UAD-NG catalogue, using the same package-ID grammar as the runtime.
+- Add regression suites for installation layouts, release resolution, update provenance and APK/restore safety parity.
+
+### Fixed
+- Standalone Linux, Termux and GTK4 installations now ship the UAD-NG catalogue and the curated profiles. Uninstall uses the real `uraam` package name and keeps user configuration, backups and logs.
+- Release resolution no longer depends on the GitHub API: the stable release redirect and deterministic asset names are used, with downgrade refusal and a local `.deb` fallback that needs no network.
+- Updates are pinned to a release tag, verified against the published `SHA256SUMS` before any privileged write, and replace the engine and metadata transactionally with rollback and preserved arguments.
+- APK installation no longer grants every runtime permission implicitly (`-g` is opt-in and warned about); install and restore commands are bounded by the device timeout and recheck device identity before a batch.
+- Termux package maintainer scripts use `$PREFIX`, and the GTK4 launcher finds a `/usr/local` installation.
+
+### Changed
+- `Safe-*` profiles were conservatively cleaned of entries absent from the pinned UAD-NG catalogue or no longer classified Recommended; duplicate IDs, missing metadata and one invalid JSON profile were repaired.
+- CI actions are pinned by commit SHA, the dead GUI workflow path is fixed, `installer.sh` is covered, and macOS is documented as unsupported best effort because it requires `flock` and Bash 4+.
+- README screenshots now use the existing project captures.
+
+### Safety and compatibility
+- A release checksum proves integrity, not authenticity: it is published beside the assets, so a signature with an out-of-band key remains a maintainer decision.
+- No real Android device was validated for this release; hardware validation remains Rom's responsibility.
+
+### Validation
+- Mocked shell suites, the offline profile validator, the UAD-NG metadata check and the Python API/GUI contracts are run in CI; package builds are validated in pull-request mode.
+- No physical device, root backend or Shizuku service is used by the automated tests.
+
 ## [5.2.0] - 2026-11-15
 
 ### Added

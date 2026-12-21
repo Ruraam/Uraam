@@ -245,7 +245,7 @@ reset_logs
         pause() { :; }
         sudo() { "$@"; }
         export ARGS_LOG="$TMP_DIR/args.log"
-        printf 'y\n\n' | MOCK_RELEASE_TAG=v5.3.0 update_uraam >/dev/null
+        printf 'y\n\n' | URAAM_VERSION=5.2.0 MOCK_RELEASE_TAG=v5.3.0 update_uraam >/dev/null
     )
     grep -Fq "releases/download/v5.3.0/uraam-source_5.3.0.tar.gz" "$MOCK_URL_LOG" ||
         fail "script updater did not use the pinned release bundle"
@@ -262,7 +262,7 @@ reset_logs
         source "$ENGINE_BIN"
         show_logo() { :; }
         pause() { :; }
-        if printf 'y\n\n' | MOCK_RELEASE_TAG=v5.3.0 MOCK_MANIFEST="$CORRUPT_BUNDLE_MANIFEST" update_uraam >/dev/null; then
+        if printf 'y\n\n' | URAAM_VERSION=5.2.0 MOCK_RELEASE_TAG=v5.3.0 MOCK_MANIFEST="$CORRUPT_BUNDLE_MANIFEST" update_uraam >/dev/null; then
             exit 9
         fi
         exit 0

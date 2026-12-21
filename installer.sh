@@ -11,7 +11,7 @@ set -uo pipefail
 # ------------------------------------------------------------------------------
 # Configuration & Endpoints
 # ------------------------------------------------------------------------------
-CURRENT_VERSION="5.2.0"
+CURRENT_VERSION="5.3.0"
 REPO_OWNER="Ruraam"
 REPO_NAME="Uraam"
 BRANCH="main"
