@@ -1,0 +1,29 @@
+[package]
+name = "uraam-core"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "URAAM spike: pure policy core and offline profile validator"
+
+[lib]
+name = "uraam_core"
+path = "src/lib.rs"
+
+[[bin]]
+name = "uraam-core"
+path = "src/bin/uraam-core.rs"
+
+[dependencies]
+# JSON is the only thing the standard library does not do correctly for this
+# spike. Pinned exactly; see Cargo.lock for the full transitive set.
+serde_json = "=1.0.157"
+
+[profile.release]
+# Documented release profile: Cargo defaults (opt-level 3, no LTO,
+# 16 codegen units, panic=unwind, no strip). Size is measured both unstripped
+# and after an explicit `strip`.
+opt-level = 3
+lto = false
+codegen-units = 16
+panic = "unwind"
+strip = false
