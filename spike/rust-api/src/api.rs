@@ -20,7 +20,9 @@ use crate::package_info::{
     ComponentSection, parse_apk_paths, parse_component_section, parse_requested_permissions,
     parse_version_code, parse_version_name,
 };
-use crate::transport::{Backend, Session, Transport};
+use crate::transport::{
+    Backend, DeviceCommand, PackageListMode, Session, Transport, TransportError,
+};
 
 /// The stdout of one API call.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -116,13 +118,13 @@ pub fn execute(command: &str, transport: &dyn Transport, limits: &Limits) -> Api
 }
 
 fn device_info(session: &Session<'_>, backend: &Backend, transport: &dyn Transport) -> ApiOutput {
-    let getprop = |property: &str| session.getprop(property);
+    let getprop = |property| session.getprop(property);
     let model = device::device_model(getprop);
     let (rom, rom_version) = device::rom_info(getprop);
     let oem = device::oem_family(getprop);
     if let Some(error) = session.take_identity_error() {
         let property = match error {
-            crate::transport::TransportError::InconsistentIdentity { property, .. } => property,
+            TransportError::InconsistentIdentity { property, .. } => property,
             _ => "device".to_owned(),
         };
         return ApiOutput::error(
@@ -148,7 +150,7 @@ fn device_info(session: &Session<'_>, backend: &Backend, transport: &dyn Transpo
 
 fn list_packages(session: &Session<'_>, backend: &Backend, limits: &Limits) -> ApiOutput {
     let active_raw = match capture(
-        &device_output(session, "pm list packages --user 0"),
+        &device_output(session, DeviceCommand::ListPackages(PackageListMode::All)),
         limits.inventory,
     ) {
         Ok(raw) => raw,
@@ -162,8 +164,8 @@ fn list_packages(session: &Session<'_>, backend: &Backend, limits: &Limits) -> A
         Err(_) => return ApiOutput::error(EXIT_DEVICE, MSG_INVENTORY_UNRELIABLE),
     };
     // Classification is best-effort: any failure is an empty subset.
-    let system = best_effort_subset(session, "pm list packages -s --user 0", limits.inventory);
-    let user = best_effort_subset(session, "pm list packages -3 --user 0", limits.inventory);
+    let system = best_effort_subset(session, PackageListMode::System, limits.inventory);
+    let user = best_effort_subset(session, PackageListMode::User, limits.inventory);
 
     let packages: Vec<String> = active.iter().map(|p| p.as_str().to_owned()).collect();
     let mut types = Map::new();
@@ -210,8 +212,15 @@ fn list_packages(session: &Session<'_>, backend: &Backend, limits: &Limits) -> A
     )
 }
 
-fn best_effort_subset(session: &Session<'_>, command: &str, limit: usize) -> InstalledPackages {
-    match capture(&device_output(session, command), limit) {
+fn best_effort_subset(
+    session: &Session<'_>,
+    mode: PackageListMode,
+    limit: usize,
+) -> InstalledPackages {
+    match capture(
+        &device_output(session, DeviceCommand::ListPackages(mode)),
+        limit,
+    ) {
         Ok(raw) => InstalledPackages::parse_pm_output(&raw, true).unwrap_or_default(),
         Err(_) => InstalledPackages::default(),
     }
@@ -226,8 +235,9 @@ fn package_info(
     let package = command
         .strip_prefix("package-info:")
         .expect("dispatch validated the prefix");
+    let package_id = PackageId::parse(package, PackageGrammar::Api).expect("preflight validated");
     let paths_raw = match capture(
-        &device_output(session, &format!("pm path --user 0 {package}")),
+        &device_output(session, DeviceCommand::PackagePaths(package_id.clone())),
         limits.paths,
     ) {
         Ok(raw) => raw,
@@ -240,7 +250,7 @@ fn package_info(
 
     let mut metadata_limited = false;
     let dump = match capture(
-        &device_output(session, &format!("dumpsys package {package}")),
+        &device_output(session, DeviceCommand::PackageDump(package_id)),
         limits.dumpsys,
     ) {
         Ok(raw) => raw,
@@ -292,7 +302,7 @@ fn package_info(
 
 /// Run a device command, mapping transport failures to the status the Bash
 /// transport would have produced.
-fn device_output(session: &Session<'_>, command: &str) -> CommandOutput {
+fn device_output(session: &Session<'_>, command: DeviceCommand) -> CommandOutput {
     session.run(command).unwrap_or_else(|error| CommandOutput {
         status: error.as_command_status(),
         stdout: String::new(),

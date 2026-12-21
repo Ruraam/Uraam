@@ -2,6 +2,12 @@
 
 use serde_json::{Value, json};
 
+/// URAAM engine version reported in the JSON payloads.
+///
+/// It mirrors `URAAM_VERSION` in `uraam.sh`; bump both together. A future
+/// packaging step can inject it at build time instead.
+pub const ENGINE_VERSION: &str = "5.3.0";
+
 /// Usage error, invalid command or invalid package identifier.
 pub const EXIT_USAGE: i32 = 2;
 /// Fixture/engine unavailable.

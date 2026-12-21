@@ -1,17 +1,29 @@
 # URAAM Rust API spike (read-only JSON API)
 
-Isolated spike on `spike/rust-transports`, branched from `spike/rust-api` at
-`77c26c7`. It reuses the typed policy core (`../rust-core`) and exposes the
-three read-only commands of `uraam-api.sh` over a **simulated** transport. It
-is **not** a release, and the GUI is untouched.
+Isolated spike on `spike/rust-transports`, rebased on `main` `5921acf`. It
+reuses the typed policy core (`../rust-core`) and exposes the three read-only
+commands of `uraam-api.sh` over a closed transport interface: a simulated
+fixture for tests and the **real read-only ADB** transport. It is **not** a
+release, and the GUI is untouched.
 
 ## Read-only by construction
 
-- No real transport: device answers come from a fixture-backed simulated
-  transport. No ADB, Shizuku, root, socket or process.
-- No `std::process::Command`, no `exec`/`spawn`/`fork`/`popen`/`system`, no
-  write call. Checked by `sources_have_no_external_process_or_write_path` in
-  `tests/contract.rs`, which scans every `src/**/*.rs`.
+- The only process path is the ADB client in `src/transport_adb.rs`, and it
+  can only run the fixed `adb` program. Commands are a closed read-only enum
+  (`DeviceCommand`): getprop of a fixed property set, `pm list packages`,
+  `pm path`, `dumpsys package`. There is no shell, no `-c`, no free-form
+  string and no user-provided argument; package ids are grammar-validated and
+  passed as one argv element.
+- Every ADB invocation is bounded in time (`URAAM_API_DEVICE_TIMEOUT`, 5 s
+  default, 30 s max) and in bytes (the API ceilings); the child is killed on
+  the deadline or when stdout overflows. stderr is discarded.
+- No socket and no write call. `sources_have_no_external_process_or_write_path`
+  in `tests/contract.rs` scans the shipped part of every `src/**/*.rs` and
+  allows process tokens only in `transport_adb.rs`; no other file may name
+  one.
+- Mutating or unknown commands (`apply`, `install`, `uninstall`, `restore`, …)
+  are refused with the contract error and exit 2, never ignored.
+- `#![forbid(unsafe_code)]` in the library and the binary.
 - Mutating or unknown commands (`apply`, `install`, `uninstall`, `restore`, …)
   are refused with the contract error and exit 2, never ignored.
 - `#![forbid(unsafe_code)]` in the library and the binary.
@@ -22,7 +34,8 @@ is **not** a release, and the GUI is untouched.
 |---|---|
 | `CONTRACT.md` | Frozen contract of `uraam-api.sh`, its ambiguities and the additive extension |
 | `src/limits.rs` | Output ceilings and bounded capture semantics |
-| `src/transport.rs` | `Transport` interface, backend identity, identity guard |
+| `src/transport.rs` | `Transport` interface, `DeviceCommand` whitelist, backend identity, identity guard |
+| `src/transport_adb.rs` | The real ADB transport: the only process path, bounded |
 | `src/fixture.rs` | Bounded fixture input and its simulated transport |
 | `src/device.rs` | OEM/ROM/model identity, ported from the engine |
 | `src/package_info.rs` | `pm path` and `dumpsys package` parsers |
@@ -32,12 +45,24 @@ is **not** a release, and the GUI is untouched.
 | `differential/api_diff.py` | Bash API oracle vs Rust API, same fixtures |
 | `differential/bench_api.py` | Command latency, median of 31 runs |
 
-## Transports (simulated only)
+## Transports
 
 `Transport` is the interface: `engine_version`, `backend`, and
-`run(command) -> Result<CommandOutput, TransportError>`. The only
-implementation is the fixture-backed simulator, parameterized by
-`TransportKind::{Adb, Shizuku, Root}`. It can inject:
+`run(&DeviceCommand) -> Result<CommandOutput, TransportError>`.
+
+**Real ADB** (`--adb`, the default without a fixture): discovery runs
+`adb devices` and `adb -s SERIAL get-state`, then only the commands of the
+closed enum. The serial is validated (`[A-Za-z0-9._:-]`, at most 128 bytes)
+before becoming an argument. Transport time is accumulated and can be printed
+on stderr with `URAAM_API_TIMING=1`, for the device measurement split.
+
+**Shizuku and root are not covered** by a real transport in this step. They
+would need `rish`/`su` on the device, i.e. a privilege path that has not been
+proven without a new privilege request or mutation. They stay simulated-only
+and are reported as such; nothing was silently simulated.
+
+The **fixture-backed simulator** (`--fixture FILE`) is parameterized by
+`TransportKind::{Adb, Shizuku, Root}` and can inject:
 
 - scripted responses and **sequences** (the same command answered differently
   on successive calls);
@@ -90,11 +115,9 @@ selectability and mutability are now separate:
 - `list-packages` reports the protected subset in the additive
   `protected_packages` field.
 
-The Bash side is a separate PR, [#26](https://github.com/Ruraam/Uraam/pull/26),
-because it changes the 5.3.0 product. Until it is merged, the differential
-against `main` runs with `URAAM_ALLOW_PRE_MERGE=1`, which normalizes the new
-field and marks the two single-segment cases as expected. Against the fixed
-Bash oracle there is no divergence.
+The Bash side was merged as PR
+[#26](https://github.com/Ruraam/Uraam/pull/26); `main` is `5921acf`. No
+pre-merge normalization is used any more.
 
 ## Commands
 
@@ -117,9 +140,9 @@ panic=unwind, no strip). Sizes are `llvm-strip-19` on copies.
 
 | Target | Unstripped | Stripped | Status |
 |---|---:|---:|---|
-| aarch64-unknown-linux-gnu (glibc) | 4 891 440 B | **529 144 B** | built, executed |
-| x86_64-unknown-linux-gnu (glibc) | 4 797 056 B | **582 544 B** | built (cross); executed natively in CI |
-| aarch64-linux-android (Bionic, dynamic) | 4 873 704 B | **536 608 B** | built with NDK r28c sysroot + rust-lld |
+| aarch64-unknown-linux-gnu (glibc) | 5 089 120 B | **660 224 B** | built, executed |
+| x86_64-unknown-linux-gnu (glibc) | 4 982 776 B | **721 816 B** | built (cross); executed natively in CI |
+| aarch64-linux-android (Bionic, dynamic) | 5 042 640 B | **649 384 B** | built with NDK r28c sysroot + rust-lld; executed in Termux |
 
 `cargo build --locked` was used for all three targets; `Cargo.lock` is
 committed and unchanged by the builds.
@@ -132,13 +155,18 @@ parsed JSON and exit codes.
 
 - Against the fixed Bash oracle (PR #26): **131/131 same exit code and same
   parsed body, 0 divergence**, including SHIZUKU scenarios run as `nobody`.
-- Against `main` with `URAAM_ALLOW_PRE_MERGE=1` (no SHIZUKU): 128 cases,
-  125 match, **3 expected** single-segment differences, 0 unexpected.
+- Against `main` (no SHIZUKU): 128 cases, **all match**.
 - Cases: ADB/ROOT/SHIZUKU, valid/empty/malformed inventory, single-segment and
   mixed inventory, an anonymized real S24+ inventory, subset failures,
   both-subset classification, exact size boundaries and overflows, timeouts,
   partial failures, failed dumpsys, absent vs empty sections, invalid IDs,
   mutating/unknown commands, zero/two arguments, help, and deterministic fuzz.
+- Real device (S24+, ADB, read-only): `device-info`, `list-packages` and
+  `package-info:com.termux` are field-by-field identical to `uraam-api.sh` on
+  `main`; the serial is redacted from every report and log.
+- Final Bionic smoke in Termux on the same device: the three commands produce
+  byte-identical JSON to glibc (SHA-256 compared; transfer removed and its
+  absence verified).
 
 The policy-core differential (`../../rust-core/differential/policy_diff.sh`)
 is also green against the fixed engine (1 414 protection, 302+302 risk, 31
@@ -165,19 +193,38 @@ The Bash figures include sourcing the 82 KiB engine and one host process per
 device command in the mock transport. This is a simulated-fixture benchmark,
 not a device benchmark.
 
+Real device, 15 runs per command, S24+ over ADB, `URAAM_API_TIMING=1` (the
+transport split is measured inside the ADB transport; the remainder includes
+process startup, discovery and JSON parsing):
+
+| Command | Total median | ADB transport | Non-transport |
+|---|---:|---:|---:|
+| device-info | 1 354.31 ms | 1 331.21 ms | 23.10 ms |
+| list-packages | 309.55 ms | 286.48 ms | 23.07 ms |
+| package-info:com.termux | 370.21 ms | 348.83 ms | 21.38 ms |
+
+ADB round trips dominate; no speed-up is claimed for transport time.
+
 ## Known limits
 
-- No real transport, no device access in this step: fixtures only.
+- Real ADB is covered; **Shizuku and root are not**. A real `rish`/`su` path
+  would need a privilege the step does not prove, so they remain simulated and
+  are reported as uncovered, not faked.
+- Real timeout, truncated output and mid-session disconnect are not injectable
+  on the device without mutating it. The bounded runner is tested with a mock
+  `adb` process (timeout, overflow, partial output), the API with scripted
+  transports, and the device-absent path with a real non-existent serial.
+- Identity change is covered in simulation; a real changing identity would
+  require mutating the device.
 - SHIZUKU is covered differentially through `setpriv` to `nobody` locally; the
   CI runner is not root, so CI skips those three scenarios.
 - The fixture transport is text; raw non-UTF-8 device bytes are not
   representable. Invalid UTF-8 in the fixture file itself is refused.
-- The Termux smoke of the API binary passed at `77c26c7`; this step's binary
-  was not re-smoked on the device because the step forbids device access.
-- Bionic timing under qemu is not representative of Termux; no device timings
-  are claimed.
+- `ENGINE_VERSION` is a compiled constant mirroring `URAAM_VERSION`; both must
+  be bumped together until packaging injects it.
+- A descendant holding stdout can delay the reader thread after a kill; the
+  deadline still returns. Real `adb` is a single client process.
 - `Safe-TCL-AndroidTV.json` (empty `apps`) and the digit-leading
   API/engine grammar remain reserved and unchanged.
 - CI: `.github/workflows/rust-api-spike.yml` runs the glibc tests and the
-  differential on ubuntu-latest with `URAAM_ALLOW_PRE_MERGE=1`; it has not been
-  run for this head yet.
+  differential on ubuntu-latest.

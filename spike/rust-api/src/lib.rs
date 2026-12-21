@@ -15,3 +15,4 @@ pub mod fixture;
 pub mod limits;
 pub mod package_info;
 pub mod transport;
+pub mod transport_adb;

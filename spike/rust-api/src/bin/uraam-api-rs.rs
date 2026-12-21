@@ -1,18 +1,23 @@
-//! `uraam-api-rs`: read-only JSON API CLI over a simulated device session.
+//! `uraam-api-rs`: read-only JSON API CLI.
 //!
-//! No command execution, no transport, no writes. The fixture file is the
-//! only input.
+//! Two data sources: a bounded fixture (simulated transport, used by tests and
+//! by the Termux smoke) or the real ADB transport (`--adb`, the default).
+//! Shizuku and root are not implemented here: they would need a privilege
+//! path this step does not prove.
 
 #![forbid(unsafe_code)]
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
-use uraam_api::api::{execute, preflight};
+use uraam_api::api::{ApiOutput, execute, preflight};
 use uraam_api::cli::parse;
-use uraam_api::contract::{EXIT_ENGINE, EXIT_USAGE, error_body};
+use uraam_api::contract::{ENGINE_VERSION, EXIT_ENGINE, EXIT_USAGE, error_body};
 use uraam_api::fixture::Fixture;
 use uraam_api::limits::Limits;
+use uraam_api::transport::UnavailableTransport;
+use uraam_api::transport_adb::AdbTransport;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -30,31 +35,52 @@ fn main() -> ExitCode {
         return ExitCode::from(output.code as u8);
     }
 
-    let path = match invocation
-        .fixture
-        .or_else(|| std::env::var("URAAM_API_FIXTURE").ok())
-    {
-        Some(path) if !path.is_empty() => PathBuf::from(path),
-        _ => {
-            print_json(&error_body(
-                "URAAM API fixture not found: pass --fixture FILE or set URAAM_API_FIXTURE",
-            ));
-            return ExitCode::from(EXIT_ENGINE as u8);
-        }
-    };
-    let fixture = match Fixture::load(&path) {
-        Ok(fixture) => fixture,
-        Err(error) => {
-            print_json(&error_body(&format!(
-                "URAAM API fixture unavailable ({}): {error}",
-                path.display()
-            )));
-            return ExitCode::from(EXIT_ENGINE as u8);
-        }
-    };
     let limits = Limits::from_env();
-    let output = execute(command, &fixture, &limits);
+    let environment_fixture = || {
+        std::env::var("URAAM_API_FIXTURE")
+            .ok()
+            .filter(|path| !path.is_empty())
+    };
+    let fixture_path = match &invocation.fixture {
+        Some(path) => Some(path.clone()),
+        None if invocation.adb => None,
+        None => environment_fixture(),
+    };
+
+    if let Some(path) = fixture_path {
+        let fixture = match Fixture::load(&PathBuf::from(&path)) {
+            Ok(fixture) => fixture,
+            Err(error) => {
+                print_json(&error_body(&format!(
+                    "URAAM API fixture unavailable ({path}): {error}"
+                )));
+                return ExitCode::from(EXIT_ENGINE as u8);
+            }
+        };
+        return finish(execute(command, &fixture, &limits), None);
+    }
+
+    match AdbTransport::discover(limits) {
+        Ok(Some(adb)) => {
+            let output = execute(command, &adb, &limits);
+            finish(output, Some(adb.transport_time()))
+        }
+        Ok(None) | Err(_) => {
+            let unavailable = UnavailableTransport {
+                engine_version: ENGINE_VERSION.to_owned(),
+            };
+            finish(execute(command, &unavailable, &limits), None)
+        }
+    }
+}
+
+fn finish(output: ApiOutput, transport_time: Option<Duration>) -> ExitCode {
     print!("{}", output.render());
+    if std::env::var("URAAM_API_TIMING").as_deref() == Ok("1")
+        && let Some(time) = transport_time
+    {
+        eprintln!("transport_us={}", time.as_micros());
+    }
     ExitCode::from(output.code as u8)
 }
 
