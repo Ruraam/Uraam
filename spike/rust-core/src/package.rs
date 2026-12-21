@@ -6,9 +6,11 @@
 //! * [`PackageGrammar::Profile`] is the grammar of `load_packages_from_json`
 //!   in `uraam.sh` and of the offline profile validator:
 //!   `^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$`
-//! * [`PackageGrammar::Inventory`] is the grammar used for `pm list packages`
-//!   output in `uraam.sh` and for `package-info:` in `uraam-api.sh`:
-//!   `^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$`
+//! * [`PackageGrammar::Api`] is the grammar of `package-info:` in
+//!   `uraam-api.sh`: `^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$`
+//! * [`PackageGrammar::Inventory`] is the grammar of `pm list packages`
+//!   output: `^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)*$` - a real Android
+//!   inventory contains framework identities such as `android`.
 //!
 //! The inventory grammar accepts segments that start with a digit; the
 //! profile grammar does not. Keeping them as separate constructors means a
@@ -20,9 +22,13 @@ use std::fmt;
 /// Which URAAM grammar an identifier is being checked against.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PackageGrammar {
-    /// Profile/JSON grammar (strict segment start).
+    /// Profile/JSON grammar (strict segment start, at least one dot).
     Profile,
-    /// Device inventory and API grammar.
+    /// `package-info:` API grammar (at least one dot, later segments may
+    /// start with a digit).
+    Api,
+    /// Device inventory grammar: zero or more dotted segments, because real
+    /// Android inventories contain framework identities such as `android`.
     Inventory,
 }
 
@@ -31,7 +37,8 @@ impl PackageGrammar {
     pub const fn as_str(self) -> &'static str {
         match self {
             PackageGrammar::Profile => r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$",
-            PackageGrammar::Inventory => r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$",
+            PackageGrammar::Api => r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$",
+            PackageGrammar::Inventory => r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)*$",
         }
     }
 }
@@ -46,7 +53,12 @@ impl PackageId {
         Self::parse(value, PackageGrammar::Profile)
     }
 
-    /// Parse with the device-inventory/API grammar.
+    /// Parse with the `package-info:` API grammar.
+    pub fn parse_api(value: &str) -> Result<Self, PackageIdError> {
+        Self::parse(value, PackageGrammar::Api)
+    }
+
+    /// Parse with the device-inventory grammar.
     pub fn parse_inventory(value: &str) -> Result<Self, PackageIdError> {
         Self::parse(value, PackageGrammar::Inventory)
     }
@@ -58,6 +70,41 @@ impl PackageId {
 
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+/// A package identifier that the strict profile grammar can address.
+///
+/// Single-segment framework identities (`android`), and inventory-only names
+/// whose later segments start with a digit, can never be converted into this
+/// type. Selection is therefore impossible for them by construction.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct ProfileAddressableId(PackageId);
+
+impl ProfileAddressableId {
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+
+    pub fn package(&self) -> &PackageId {
+        &self.0
+    }
+}
+
+impl TryFrom<&PackageId> for ProfileAddressableId {
+    type Error = PackageIdError;
+
+    fn try_from(package: &PackageId) -> Result<Self, Self::Error> {
+        parse_with(package.as_str(), PackageGrammar::Profile)?;
+        Ok(Self(package.clone()))
+    }
+}
+
+impl TryFrom<PackageId> for ProfileAddressableId {
+    type Error = PackageIdError;
+
+    fn try_from(package: PackageId) -> Result<Self, Self::Error> {
+        Self::try_from(&package)
     }
 }
 
@@ -109,7 +156,7 @@ fn parse_with(value: &str, grammar: PackageGrammar) -> Result<(), PackageIdError
         later += 1;
         validate_later_segment(segment, grammar)?;
     }
-    if later == 0 {
+    if later == 0 && grammar != PackageGrammar::Inventory {
         return Err(PackageIdError::SingleSegment);
     }
     Ok(())
@@ -138,7 +185,7 @@ fn validate_later_segment(segment: &str, grammar: PackageGrammar) -> Result<(), 
     let first = chars.next().unwrap_or_default();
     let first_ok = match grammar {
         PackageGrammar::Profile => first.is_ascii_alphabetic(),
-        PackageGrammar::Inventory => first.is_ascii_alphanumeric(),
+        PackageGrammar::Api | PackageGrammar::Inventory => first.is_ascii_alphanumeric(),
     };
     if !first_ok {
         return Err(PackageIdError::InvalidSegmentStart);
@@ -195,11 +242,10 @@ mod tests {
     }
 
     #[test]
-    fn inventory_grammar_is_looser_only_for_later_segment_starts() {
-        assert!(PackageId::parse_inventory("com.example.2foo").is_ok());
-        assert!(PackageId::parse_inventory("com.1example").is_ok());
-        assert!(PackageId::parse_inventory("com.example.foo").is_ok());
-        // Still anchored and still requires a letter first and a dot.
+    fn api_grammar_keeps_the_dot_but_allows_digit_leading_later_segments() {
+        assert!(PackageId::parse_api("com.example.2foo").is_ok());
+        assert!(PackageId::parse_api("com.1example").is_ok());
+        assert!(PackageId::parse_api("com.example.foo").is_ok());
         for value in [
             "1com.example",
             "android",
@@ -207,9 +253,39 @@ mod tests {
             "com.example.",
             "com.example.foo bar",
         ] {
-            assert!(PackageId::parse_inventory(value).is_err(), "{value:?}");
+            assert!(PackageId::parse_api(value).is_err(), "{value:?}");
         }
         assert!(PackageId::parse_profile("com.example.2foo").is_err());
+    }
+
+    #[test]
+    fn inventory_grammar_accepts_single_segment_framework_identities() {
+        assert!(PackageId::parse_inventory("android").is_ok());
+        assert!(PackageId::parse_inventory("unknownframework").is_ok());
+        assert!(PackageId::parse_inventory("com.example.2foo").is_ok());
+        // Still anchored, still letter-first, still no empty segments.
+        for value in [
+            "1android",
+            "com..example",
+            "com.example.",
+            "com.example.foo bar",
+            "com.example.foo\n",
+        ] {
+            assert!(PackageId::parse_inventory(value).is_err(), "{value:?}");
+        }
+        // The profile grammar is deliberately not widened.
+        assert!(PackageId::parse_profile("android").is_err());
+        assert!(PackageId::parse_profile("unknownframework").is_err());
+    }
+
+    #[test]
+    fn profile_addressable_ids_exclude_single_segment_and_inventory_only_names() {
+        let ok = PackageId::parse_profile("com.example.app").unwrap();
+        assert!(ProfileAddressableId::try_from(&ok).is_ok());
+        for value in ["android", "com.example.2foo", "com.1example"] {
+            let package = PackageId::parse_inventory(value).unwrap();
+            assert!(ProfileAddressableId::try_from(package).is_err(), "{value}");
+        }
     }
 
     #[test]
@@ -240,8 +316,12 @@ mod tests {
             r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$"
         );
         assert_eq!(
-            PackageGrammar::Inventory.as_str(),
+            PackageGrammar::Api.as_str(),
             r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$"
+        );
+        assert_eq!(
+            PackageGrammar::Inventory.as_str(),
+            r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)*$"
         );
     }
 }

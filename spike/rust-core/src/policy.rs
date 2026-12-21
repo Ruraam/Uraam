@@ -15,7 +15,7 @@
 
 use crate::catalogue::Catalogue;
 use crate::inventory::InstalledPackages;
-use crate::package::PackageId;
+use crate::package::{PackageId, ProfileAddressableId};
 use crate::protection::Protection;
 use crate::risk::{BlockReason, RiskLevel, SafeRisk};
 
@@ -34,7 +34,7 @@ use crate::risk::{BlockReason, RiskLevel, SafeRisk};
 /// ```
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SelectablePackage {
-    package: PackageId,
+    package: ProfileAddressableId,
     risk: SafeRisk,
     category: Option<String>,
     description: Option<String>,
@@ -42,6 +42,11 @@ pub struct SelectablePackage {
 
 impl SelectablePackage {
     pub fn package(&self) -> &PackageId {
+        self.package.package()
+    }
+
+    /// The profile-addressable identity behind this selection.
+    pub fn addressable(&self) -> &ProfileAddressableId {
         &self.package
     }
 
@@ -103,12 +108,17 @@ pub fn classify(
     let metadata = catalogue.and_then(|catalogue| catalogue.metadata(package.as_str()));
     let risk = metadata.map_or(RiskLevel::Unknown, |metadata| metadata.removal);
     match risk.selectable() {
-        Ok(risk) => PackageVerdict::Selectable(SelectablePackage {
-            package: package.clone(),
-            risk,
-            category: metadata.and_then(|metadata| metadata.category.clone()),
-            description: metadata.and_then(|metadata| metadata.description.clone()),
-        }),
+        Ok(risk) => match ProfileAddressableId::try_from(package) {
+            Ok(addressable) => PackageVerdict::Selectable(SelectablePackage {
+                package: addressable,
+                risk,
+                category: metadata.and_then(|metadata| metadata.category.clone()),
+                description: metadata.and_then(|metadata| metadata.description.clone()),
+            }),
+            // Reserved identity: the inventory may contain it, but no type
+            // path leads from it to a selection.
+            Err(_) => PackageVerdict::Protected,
+        },
         Err(reason) => PackageVerdict::Blocked(reason),
     }
 }
@@ -225,7 +235,10 @@ impl SelectablePackage {
     /// correct policy can never produce.
     fn for_test(package: &str, risk: SafeRisk) -> Self {
         Self {
-            package: PackageId::parse_profile(package).expect("test package id"),
+            package: ProfileAddressableId::try_from(
+                PackageId::parse_profile(package).expect("test package id"),
+            )
+            .expect("profile-addressable test package"),
             risk,
             category: None,
             description: None,
@@ -330,6 +343,26 @@ mod tests {
             ),
             PackageVerdict::Blocked(BlockReason::Unknown)
         );
+    }
+
+    #[test]
+    fn single_segment_and_inventory_only_ids_are_never_selectable() {
+        let catalogue = Catalogue::from_json(
+            &json!({
+                "android": {"removal": "Recommended"},
+                "com.example.2foo": {"removal": "Recommended"},
+                "unknownframework": {"removal": "Recommended"}
+            }),
+            "rev",
+        )
+        .unwrap();
+        for package in ["android", "unknownframework", "com.example.2foo"] {
+            let parsed = PackageId::parse_inventory(package).unwrap();
+            let installed = InstalledPackages::from_packages([parsed.clone()]);
+            let verdict = classify(&parsed, &installed, Some(&catalogue), Protection::URAAM);
+            assert_eq!(verdict, PackageVerdict::Protected, "{package}");
+            assert!(!verdict.is_selectable(), "{package}");
+        }
     }
 
     #[test]

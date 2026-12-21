@@ -51,6 +51,13 @@ jobs:
           cargo clippy --locked --manifest-path spike/rust-api/Cargo.toml --all-targets -- -D warnings
 
       - name: Bash API differential
+        # URAAM_ALLOW_PRE_MERGE normalizes the additive protected_packages
+        # field and the two single-segment cases until the separate Bash fix
+        # (PR #26) is merged; remove it afterwards.
+        # SHIZUKU scenarios need setpriv to a non-root uid and run locally
+        # (URAAM_SHIZUKU_ORACLE), not on this runner.
+        env:
+          URAAM_ALLOW_PRE_MERGE: "1"
         run: |
           cargo build --release --locked --manifest-path spike/rust-api/Cargo.toml
           python3 spike/rust-api/differential/api_diff.py
