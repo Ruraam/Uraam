@@ -28,7 +28,12 @@ RUST = Path(
         "URAAM_API_RS_BIN", REPO / "spike" / "rust-api" / "target" / "release" / "uraam-api-rs"
     )
 )
-BASH_API = REPO / "uraam-api.sh"
+BASH_API = Path(os.environ.get("URAAM_BASH_API", REPO / "uraam-api.sh"))
+# Until the separate Bash fix PR is merged, the main-branch oracle does not
+# emit protected_packages and still rejects single-segment inventory entries.
+# This flag makes those known differences explicit instead of failing CI
+# silently; it must be removed once the Bash fix is merged.
+ALLOW_PRE_MERGE = os.environ.get("URAAM_ALLOW_PRE_MERGE") == "1"
 ENGINE_VERSION = "5.3.0"
 SERIAL = "TEST-SERIAL"
 
@@ -84,6 +89,7 @@ class Scenario:
         compare="json",
         run_as_nobody=False,
         bash_api=None,
+        pre_merge=False,
     ):
         self.name = name
         self.args = list(args)
@@ -96,6 +102,7 @@ class Scenario:
         self.compare = compare
         self.run_as_nobody = run_as_nobody
         self.bash_api = bash_api
+        self.pre_merge = pre_merge
 
     def fixture(self):
         if self.backend == "ADB":
@@ -287,6 +294,12 @@ def compare(scenario: Scenario, bash, rust):
     else:
         bash_kind, bash_body = normalize(bash.stdout)
         rust_kind, rust_body = normalize(rust.stdout)
+        if ALLOW_PRE_MERGE and isinstance(bash_body, dict) and isinstance(rust_body, dict):
+            # Additive field from the Rust side; the Bash fix PR adds it too.
+            rust_body = dict(rust_body)
+            rust_body.pop("protected_packages", None)
+            bash_body = dict(bash_body)
+            bash_body.pop("protected_packages", None)
         result["body_match"] = bash_kind == rust_kind and bash_body == rust_body
         if not result["body_match"]:
             result["detail"] = f"bash={bash_body!r} rust={rust_body!r}"
@@ -329,7 +342,41 @@ def scenarios():
         "getprop ro.product.model": {"stdout": "M\u0007\n"},
     })
     add("list-packages ADB", ["list-packages"])
+    add(
+        "list-packages with single-segment android",
+        ["list-packages"],
+        responses={
+            "pm list packages --user 0": {
+                "stdout": "package:android\npackage:com.example.alpha\n"
+            },
+            "pm list packages -s --user 0": {"stdout": "package:android\n"},
+            "pm list packages -3 --user 0": {"stdout": "package:com.example.alpha\n"},
+        },
+        pre_merge=True,
+    )
+    add(
+        "list-packages with unknown single-segment identity",
+        ["list-packages"],
+        responses={
+            "pm list packages --user 0": {"stdout": "package:frame\n"},
+            "pm list packages -s --user 0": {"stdout": "package:frame\n"},
+            "pm list packages -3 --user 0": {"stdout": ""},
+        },
+        pre_merge=True,
+    )
+    add(
+        "list-packages mixed valid and malformed",
+        ["list-packages"],
+        responses={
+            "pm list packages --user 0": {"stdout": "package:android\npackage:bad-name\n"}
+        },
+    )
     add("list-packages ROOT", ["list-packages"], backend="ROOT")
+    add("list-packages no backend", ["list-packages"], backend=None,
+        adb_devices="List of devices attached\n")
+    add("list-packages inventory timeout", ["list-packages"], responses={
+        "pm list packages --user 0": {"status": 124}
+    })
     add("list-packages malformed inventory", ["list-packages"], responses={
         "pm list packages --user 0": {"stdout": "package:com.example.alpha\ntruncated\n"}
     })
@@ -369,21 +416,21 @@ def scenarios():
                 ["device-info"],
                 backend="SHIZUKU",
                 run_as_nobody=True,
-                bash_api=shizuku_oracle / "uraam-api.sh",
+                bash_api=(BASH_API if os.environ.get("URAAM_BASH_API") else shizuku_oracle / "uraam-api.sh"),
             )
             add(
                 "list-packages SHIZUKU",
                 ["list-packages"],
                 backend="SHIZUKU",
                 run_as_nobody=True,
-                bash_api=shizuku_oracle / "uraam-api.sh",
+                bash_api=(BASH_API if os.environ.get("URAAM_BASH_API") else shizuku_oracle / "uraam-api.sh"),
             )
             add(
                 "package-info SHIZUKU",
                 ["package-info:com.example.alpha"],
                 backend="SHIZUKU",
                 run_as_nobody=True,
-                bash_api=shizuku_oracle / "uraam-api.sh",
+                bash_api=(BASH_API if os.environ.get("URAAM_BASH_API") else shizuku_oracle / "uraam-api.sh"),
             )
     add("package-info split", ["package-info:com.example.split"], responses={
         "pm path --user 0 com.example.split": {
@@ -395,6 +442,13 @@ def scenarios():
         "pm path --user 0 com.example.bad": {
             "stdout": "relative.apk\npackage:relative.apk\npackage:/data/app/../escape.apk\npackage:/data/app/space name.apk\n"
         }
+    })
+    add("package-info path timeout", ["package-info:com.example.ptimeout"], responses={
+        "pm path --user 0 com.example.ptimeout": {"status": 124}
+    })
+    add("package-info dumpsys timeout status", ["package-info:com.example.dtimeout"], responses={
+        "pm path --user 0 com.example.dtimeout": {"stdout": "package:/data/app/dtimeout/base.apk\n"},
+        "dumpsys package com.example.dtimeout": {"status": 124}
     })
     add("package-info partial path failure", ["package-info:com.example.partial"], responses={
         "pm path --user 0 com.example.partial": {
@@ -485,6 +539,7 @@ def main() -> int:
         "code_match": 0,
         "body_match": 0,
         "divergences": [],
+        "pre_merge_expected": [],
     }
     workspace = Path(tempfile.mkdtemp(prefix="uraam-api-diff-"))
     workspace.chmod(0o755)
@@ -497,7 +552,10 @@ def main() -> int:
             stats["code_match"] += result["code_match"]
             stats["body_match"] += result["body_match"]
             if not (result["code_match"] and result["body_match"]):
-                stats["divergences"].append(result)
+                if ALLOW_PRE_MERGE and scenario.pre_merge:
+                    stats["pre_merge_expected"].append(result)
+                else:
+                    stats["divergences"].append(result)
     finally:
         shutil.rmtree(workspace, ignore_errors=True)
 
@@ -505,6 +563,9 @@ def main() -> int:
     print(f"cases:              {stats['cases']}")
     print(f"same exit code:     {stats['code_match']}")
     print(f"same parsed body:   {stats['body_match']}")
+    print(f"pre-merge expected: {len(stats['pre_merge_expected'])}")
+    for divergence in stats["pre_merge_expected"]:
+        print(f"  - {divergence['name']} (waiting for the Bash fix PR)")
     print(f"divergences:        {len(stats['divergences'])}")
     for divergence in stats["divergences"][:20]:
         print(

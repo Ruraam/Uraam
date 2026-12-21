@@ -1,12 +1,13 @@
 //! Read-only API commands, mirroring `uraam-api.sh`.
 //!
-//! Every command is a pure function of the simulated device session and the
-//! output limits. There is no transport, no process, and no write path.
+//! Every command is a pure function of a simulated transport and the output
+//! limits. There is no real transport, no process, and no write path.
 
 use serde_json::{Map, Value, json};
 
 use uraam_core::inventory::InstalledPackages;
 use uraam_core::package::{PackageGrammar, PackageId};
+use uraam_core::protection::Protection;
 
 use crate::contract::{
     EXIT_BACKEND, EXIT_DEVICE, EXIT_LIMIT, EXIT_USAGE, MSG_INVALID_PACKAGE,
@@ -14,12 +15,12 @@ use crate::contract::{
     MSG_PATHS_UNAVAILABLE, MSG_UNSUPPORTED, error_body, usage,
 };
 use crate::device;
-use crate::fixture::{Backend, Fixture};
-use crate::limits::{CaptureError, Limits, capture};
+use crate::limits::{CommandOutput, Limits, capture};
 use crate::package_info::{
     ComponentSection, parse_apk_paths, parse_component_section, parse_requested_permissions,
     parse_version_code, parse_version_name,
 };
+use crate::transport::{Backend, Session, Transport};
 
 /// The stdout of one API call.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -64,7 +65,7 @@ impl ApiOutput {
     }
 }
 
-/// Validate the command shape before any fixture is loaded, exactly in the
+/// Validate the command shape before any transport is loaded, exactly in the
 /// order of the Bash API (argument, command, package id, then engine/backend).
 /// Returns `Some` when the answer does not need a device session.
 pub fn preflight(command: &str) -> Option<ApiOutput> {
@@ -75,26 +76,27 @@ pub fn preflight(command: &str) -> Option<ApiOutput> {
         }),
         "device-info" | "list-packages" => None,
         _ => match command.strip_prefix("package-info:") {
-            Some(package) if PackageId::parse(package, PackageGrammar::Inventory).is_ok() => None,
+            Some(package) if PackageId::parse(package, PackageGrammar::Api).is_ok() => None,
             Some(_) => Some(ApiOutput::error(EXIT_USAGE, MSG_INVALID_PACKAGE)),
             None => Some(ApiOutput::error(EXIT_USAGE, MSG_UNSUPPORTED)),
         },
     }
 }
 
-/// Execute exactly one API command.
-pub fn execute(command: &str, fixture: &Fixture, limits: &Limits) -> ApiOutput {
+/// Execute exactly one API command over a transport.
+pub fn execute(command: &str, transport: &dyn Transport, limits: &Limits) -> ApiOutput {
     if let Some(output) = preflight(command) {
         return output;
     }
 
-    let Some(backend) = fixture.usable_backend() else {
+    let session = Session::new(transport);
+    let Some(backend) = session.backend().filter(|backend| backend.available) else {
         if command == "device-info" {
             return ApiOutput::json(
                 0,
                 json!({
                     "status": "disconnected",
-                    "version": fixture.engine_version(),
+                    "version": transport.engine_version(),
                     "backend": null,
                     "serial": null,
                     "model": null,
@@ -107,22 +109,34 @@ pub fn execute(command: &str, fixture: &Fixture, limits: &Limits) -> ApiOutput {
     };
 
     match command {
-        "device-info" => device_info(fixture, backend),
-        "list-packages" => list_packages(fixture, backend, limits),
-        _ => package_info(command, fixture, backend, limits),
+        "device-info" => device_info(&session, backend, transport),
+        "list-packages" => list_packages(&session, backend, limits),
+        _ => package_info(command, &session, backend, limits),
     }
 }
 
-fn device_info(fixture: &Fixture, backend: &Backend) -> ApiOutput {
-    let getprop = |property: &str| fixture.getprop(property);
+fn device_info(session: &Session<'_>, backend: &Backend, transport: &dyn Transport) -> ApiOutput {
+    let getprop = |property: &str| session.getprop(property);
     let model = device::device_model(getprop);
     let (rom, rom_version) = device::rom_info(getprop);
     let oem = device::oem_family(getprop);
+    if let Some(error) = session.take_identity_error() {
+        let property = match error {
+            crate::transport::TransportError::InconsistentIdentity { property, .. } => property,
+            _ => "device".to_owned(),
+        };
+        return ApiOutput::error(
+            EXIT_DEVICE,
+            &format!(
+                "Device identity changed during the read ({property}); mixed metadata was refused."
+            ),
+        );
+    }
     ApiOutput::json(
         0,
         json!({
             "status": "connected",
-            "version": fixture.engine_version(),
+            "version": transport.engine_version(),
             "backend": backend.kind.as_str(),
             "serial": serial_or_null(backend),
             "model": model,
@@ -132,8 +146,11 @@ fn device_info(fixture: &Fixture, backend: &Backend) -> ApiOutput {
     )
 }
 
-fn list_packages(fixture: &Fixture, backend: &Backend, limits: &Limits) -> ApiOutput {
-    let active_raw = match capture(&fixture.run("pm list packages --user 0"), limits.inventory) {
+fn list_packages(session: &Session<'_>, backend: &Backend, limits: &Limits) -> ApiOutput {
+    let active_raw = match capture(
+        &device_output(session, "pm list packages --user 0"),
+        limits.inventory,
+    ) {
         Ok(raw) => raw,
         Err(error) if error.as_status() == 126 => {
             return ApiOutput::error(EXIT_LIMIT, MSG_INVENTORY_TOO_LARGE);
@@ -145,8 +162,8 @@ fn list_packages(fixture: &Fixture, backend: &Backend, limits: &Limits) -> ApiOu
         Err(_) => return ApiOutput::error(EXIT_DEVICE, MSG_INVENTORY_UNRELIABLE),
     };
     // Classification is best-effort: any failure is an empty subset.
-    let system = best_effort_subset(fixture, "pm list packages -s --user 0", limits.inventory);
-    let user = best_effort_subset(fixture, "pm list packages -3 --user 0", limits.inventory);
+    let system = best_effort_subset(session, "pm list packages -s --user 0", limits.inventory);
+    let user = best_effort_subset(session, "pm list packages -3 --user 0", limits.inventory);
 
     let packages: Vec<String> = active.iter().map(|p| p.as_str().to_owned()).collect();
     let mut types = Map::new();
@@ -167,8 +184,13 @@ fn list_packages(fixture: &Fixture, backend: &Backend, limits: &Limits) -> ApiOu
             unclassified_count += 1;
             "unknown"
         };
-        types.insert(package.to_string(), Value::String(kind.to_owned()));
+        types.insert(package.clone(), Value::String(kind.to_owned()));
     }
+    let protected: Vec<String> = packages
+        .iter()
+        .filter(|package| Protection::URAAM.is_protected(package))
+        .cloned()
+        .collect();
     ApiOutput::json(
         0,
         json!({
@@ -179,6 +201,7 @@ fn list_packages(fixture: &Fixture, backend: &Backend, limits: &Limits) -> ApiOu
             "count": packages.len(),
             "packages": packages,
             "package_types": types,
+            "protected_packages": protected,
             "classification_available": unclassified_count == 0,
             "system_count": system_count,
             "user_count": user_count,
@@ -187,19 +210,24 @@ fn list_packages(fixture: &Fixture, backend: &Backend, limits: &Limits) -> ApiOu
     )
 }
 
-fn best_effort_subset(fixture: &Fixture, command: &str, limit: usize) -> InstalledPackages {
-    match capture(&fixture.run(command), limit) {
+fn best_effort_subset(session: &Session<'_>, command: &str, limit: usize) -> InstalledPackages {
+    match capture(&device_output(session, command), limit) {
         Ok(raw) => InstalledPackages::parse_pm_output(&raw, true).unwrap_or_default(),
         Err(_) => InstalledPackages::default(),
     }
 }
 
-fn package_info(command: &str, fixture: &Fixture, backend: &Backend, limits: &Limits) -> ApiOutput {
+fn package_info(
+    command: &str,
+    session: &Session<'_>,
+    backend: &Backend,
+    limits: &Limits,
+) -> ApiOutput {
     let package = command
         .strip_prefix("package-info:")
         .expect("dispatch validated the prefix");
     let paths_raw = match capture(
-        &fixture.run(&format!("pm path --user 0 {package}")),
+        &device_output(session, &format!("pm path --user 0 {package}")),
         limits.paths,
     ) {
         Ok(raw) => raw,
@@ -212,7 +240,7 @@ fn package_info(command: &str, fixture: &Fixture, backend: &Backend, limits: &Li
 
     let mut metadata_limited = false;
     let dump = match capture(
-        &fixture.run(&format!("dumpsys package {package}")),
+        &device_output(session, &format!("dumpsys package {package}")),
         limits.dumpsys,
     ) {
         Ok(raw) => raw,
@@ -262,15 +290,19 @@ fn package_info(command: &str, fixture: &Fixture, backend: &Backend, limits: &Li
     )
 }
 
+/// Run a device command, mapping transport failures to the status the Bash
+/// transport would have produced.
+fn device_output(session: &Session<'_>, command: &str) -> CommandOutput {
+    session.run(command).unwrap_or_else(|error| CommandOutput {
+        status: error.as_command_status(),
+        stdout: String::new(),
+    })
+}
+
 fn serial_or_null(backend: &Backend) -> Option<String> {
     backend
         .serial
         .as_deref()
         .filter(|serial| !serial.is_empty())
         .map(str::to_owned)
-}
-
-/// Map a capture error to the status the Bash API would see.
-pub fn capture_status(error: CaptureError) -> i32 {
-    error.as_status()
 }

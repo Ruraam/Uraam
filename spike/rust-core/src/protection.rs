@@ -48,6 +48,8 @@ pub enum ProtectionMatch {
     Exact,
     /// One of `SAFETY_PACKAGE_PATTERNS`, by 1-based index.
     Pattern(usize),
+    /// A single-segment framework identity: always reserved.
+    Reserved,
     /// Not protected.
     None,
 }
@@ -87,6 +89,9 @@ impl Protection {
         }
         if pattern_6_knox(package) {
             return ProtectionMatch::Pattern(6);
+        }
+        if !package.contains('.') {
+            return ProtectionMatch::Reserved;
         }
         ProtectionMatch::None
     }
@@ -190,6 +195,16 @@ mod tests {
         }
         assert!(Protection::URAAM.is_protected("com.android.systemui"));
         assert!(Protection::URAAM.is_protected("android"));
+    }
+
+    #[test]
+    fn single_segment_identities_are_reserved() {
+        let p = Protection::URAAM;
+        assert_eq!(p.classify("unknownframework"), ProtectionMatch::Reserved);
+        assert!(p.is_protected("unknownframework"));
+        assert_eq!(p.classify("android"), ProtectionMatch::Exact);
+        assert_eq!(p.classify("com.example.app"), ProtectionMatch::None);
+        assert!(!p.is_protected("com.example.app"));
     }
 
     #[test]

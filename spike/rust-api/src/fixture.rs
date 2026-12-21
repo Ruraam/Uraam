@@ -1,21 +1,28 @@
 //! Simulated device session.
 //!
 //! The Rust API never talks to a device. A fixture file supplies the backend
-//! identity and the raw stdout/status that a transport would have returned
-//! for each device command. The Bash oracle is driven with a mock `adb` that
-//! reads the same fixture, so both implementations see identical bytes.
+//! identity and the raw stdout/status that a transport would have returned for
+//! each device command, plus optional scripted sequences, timeouts and
+//! latency. The Bash oracle is driven with a mock `adb` that reads the same
+//! fixture, so both implementations see identical bytes.
 
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::fs;
 use std::path::Path;
+use std::time::Duration;
 
 use serde_json::Value;
 
 use crate::limits::{CommandOutput, limit_or_default};
+use crate::transport::{Backend, Transport, TransportError, TransportKind, command_substitution};
 
 pub const DEFAULT_MAX_FIXTURE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_FIXTURE_BYTES: usize = 64 * 1024 * 1024;
+/// Latency is a simulation knob, not a transport measurement; cap it so a
+/// malformed fixture cannot hang the process for hours.
+pub const MAX_LATENCY_MS: u64 = 60_000;
 
 /// Rust-specific input bound: the fixture is the API's only input, so it is
 /// capped before parsing to keep memory use bounded.
@@ -27,44 +34,19 @@ pub fn max_fixture_bytes_from_env() -> usize {
     )
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum BackendKind {
-    Adb,
-    Root,
-    Shizuku,
-}
-
-impl BackendKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            BackendKind::Adb => "ADB",
-            BackendKind::Root => "ROOT",
-            BackendKind::Shizuku => "SHIZUKU",
-        }
-    }
-
-    fn parse(value: &str) -> Option<Self> {
-        match value {
-            "ADB" => Some(BackendKind::Adb),
-            "ROOT" => Some(BackendKind::Root),
-            "SHIZUKU" => Some(BackendKind::Shizuku),
-            _ => None,
-        }
-    }
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Backend {
-    pub kind: BackendKind,
-    pub serial: Option<String>,
-    pub available: bool,
+enum Response {
+    Output(CommandOutput),
+    Timeout,
 }
 
 #[derive(Clone, Debug)]
 pub struct Fixture {
     engine_version: String,
     backend: Option<Backend>,
-    responses: BTreeMap<String, CommandOutput>,
+    responses: BTreeMap<String, Response>,
+    sequences: RefCell<BTreeMap<String, VecDeque<Response>>>,
+    latency: Duration,
 }
 
 impl Fixture {
@@ -122,10 +104,52 @@ impl Fixture {
                 ));
             }
         }
+        let mut sequences = BTreeMap::new();
+        match object.get("sequences") {
+            None | Some(Value::Null) => {}
+            Some(Value::Object(map)) => {
+                for (command, script) in map {
+                    let items = script.as_array().ok_or_else(|| {
+                        FixtureError::Shape("each sequence must be an array".to_owned())
+                    })?;
+                    if items.is_empty() {
+                        return Err(FixtureError::Shape(
+                            "a sequence must not be empty".to_owned(),
+                        ));
+                    }
+                    let mut queue = VecDeque::new();
+                    for item in items {
+                        queue.push_back(parse_response(item)?);
+                    }
+                    sequences.insert(command.clone(), queue);
+                }
+            }
+            Some(_) => {
+                return Err(FixtureError::Shape(
+                    "'sequences' must be an object".to_owned(),
+                ));
+            }
+        }
+        let latency = match object.get("latency_ms") {
+            None => Duration::ZERO,
+            Some(value) => {
+                let millis = value.as_u64().ok_or_else(|| {
+                    FixtureError::Shape("'latency_ms' must be a non-negative integer".to_owned())
+                })?;
+                if millis > MAX_LATENCY_MS {
+                    return Err(FixtureError::Shape(format!(
+                        "'latency_ms' must be at most {MAX_LATENCY_MS}"
+                    )));
+                }
+                Duration::from_millis(millis)
+            }
+        };
         Ok(Self {
             engine_version,
             backend,
             responses,
+            sequences: RefCell::new(sequences),
+            latency,
         })
     }
 
@@ -142,28 +166,59 @@ impl Fixture {
         self.backend.as_ref().filter(|backend| backend.available)
     }
 
-    /// Answer a device command; an absent command behaves like a missing
-    /// command (status 127, empty stdout).
-    pub fn run(&self, command: &str) -> CommandOutput {
-        self.responses
-            .get(command)
-            .cloned()
-            .unwrap_or(CommandOutput {
-                status: 127,
-                stdout: String::new(),
-            })
+    pub fn latency(&self) -> Duration {
+        self.latency
     }
 
     /// `$(getprop <prop>)`: status is ignored, trailing newlines are removed
     /// and NUL bytes are dropped like Bash command substitution.
     pub fn getprop(&self, property: &str) -> String {
-        command_substitution(&self.run(&format!("getprop {property}")).stdout)
+        match self.run(&format!("getprop {property}")) {
+            Ok(output) => command_substitution(&output.stdout),
+            Err(_) => String::new(),
+        }
     }
 }
 
-/// Bash command substitution semantics for text captured from a command.
-pub fn command_substitution(value: &str) -> String {
-    value.replace('\0', "").trim_end_matches('\n').to_owned()
+impl Transport for Fixture {
+    fn engine_version(&self) -> &str {
+        &self.engine_version
+    }
+
+    fn backend(&self) -> Option<&Backend> {
+        self.backend.as_ref()
+    }
+
+    fn run(&self, command: &str) -> Result<CommandOutput, TransportError> {
+        if !self.latency.is_zero() {
+            std::thread::sleep(self.latency);
+        }
+        if let Some(queue) = self.sequences.borrow_mut().get_mut(command) {
+            if queue.len() > 1 {
+                if let Some(response) = queue.pop_front() {
+                    return response.into_result();
+                }
+            } else if let Some(response) = queue.front() {
+                return response.clone().into_result();
+            }
+        }
+        match self.responses.get(command) {
+            Some(response) => response.clone().into_result(),
+            None => Ok(CommandOutput {
+                status: 127,
+                stdout: String::new(),
+            }),
+        }
+    }
+}
+
+impl Response {
+    fn into_result(self) -> Result<CommandOutput, TransportError> {
+        match self {
+            Response::Output(output) => Ok(output),
+            Response::Timeout => Err(TransportError::Timeout),
+        }
+    }
 }
 
 fn parse_backend(value: &Value) -> Result<Backend, FixtureError> {
@@ -173,7 +228,7 @@ fn parse_backend(value: &Value) -> Result<Backend, FixtureError> {
     let kind = object
         .get("type")
         .and_then(Value::as_str)
-        .and_then(BackendKind::parse)
+        .and_then(TransportKind::parse)
         .ok_or_else(|| {
             FixtureError::Shape("'backend.type' must be ADB, ROOT or SHIZUKU".to_owned())
         })?;
@@ -202,10 +257,13 @@ fn parse_backend(value: &Value) -> Result<Backend, FixtureError> {
     })
 }
 
-fn parse_response(value: &Value) -> Result<CommandOutput, FixtureError> {
+fn parse_response(value: &Value) -> Result<Response, FixtureError> {
     let object = value
         .as_object()
         .ok_or_else(|| FixtureError::Shape("each response must be an object".to_owned()))?;
+    if object.get("timeout") == Some(&Value::Bool(true)) {
+        return Ok(Response::Timeout);
+    }
     let status = match object.get("status") {
         None => 0,
         Some(value) => {
@@ -227,7 +285,7 @@ fn parse_response(value: &Value) -> Result<CommandOutput, FixtureError> {
             return Err(FixtureError::Shape("'stdout' must be a string".to_owned()));
         }
     };
-    Ok(CommandOutput { status, stdout })
+    Ok(Response::Output(CommandOutput { status, stdout }))
 }
 
 #[derive(Debug)]
@@ -257,6 +315,7 @@ impl std::error::Error for FixtureError {}
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::time::Instant;
 
     fn fixture(value: Value) -> Fixture {
         Fixture::from_value(&value).expect("fixture")
@@ -268,7 +327,7 @@ mod tests {
         assert_eq!(fixture.engine_version(), "5.3.0");
         assert!(fixture.backend().is_none());
         assert_eq!(
-            fixture.run("anything"),
+            fixture.run("anything").unwrap(),
             CommandOutput {
                 status: 127,
                 stdout: String::new()
@@ -283,7 +342,7 @@ mod tests {
             "backend": {"type": "ADB", "serial": "S", "available": true}
         }));
         let backend = fixture.backend().unwrap();
-        assert_eq!(backend.kind, BackendKind::Adb);
+        assert_eq!(backend.kind, TransportKind::Adb);
         assert_eq!(backend.serial.as_deref(), Some("S"));
         assert!(backend.available);
     }
@@ -308,16 +367,51 @@ mod tests {
             }
         }));
         assert_eq!(
-            fixture.run("pm list packages --user 0").stdout,
+            fixture.run("pm list packages --user 0").unwrap().stdout,
             "package:a.b\n"
         );
         assert_eq!(
-            fixture.run("dumpsys package a.b"),
+            fixture.run("dumpsys package a.b").unwrap(),
             CommandOutput {
                 status: 23,
                 stdout: String::new()
             }
         );
+    }
+
+    #[test]
+    fn sequences_pop_and_then_repeat_the_last_response() {
+        let fixture = fixture(json!({
+            "engine_version": "5.3.0",
+            "sequences": {"getprop x": [
+                {"stdout": "A\n"},
+                {"stdout": "B\n"}
+            ]}
+        }));
+        assert_eq!(fixture.run("getprop x").unwrap().stdout, "A\n");
+        assert_eq!(fixture.run("getprop x").unwrap().stdout, "B\n");
+        assert_eq!(fixture.run("getprop x").unwrap().stdout, "B\n");
+    }
+
+    #[test]
+    fn timeout_is_injectable() {
+        let fixture = fixture(json!({
+            "engine_version": "5.3.0",
+            "responses": {"cmd": {"timeout": true}}
+        }));
+        assert_eq!(fixture.run("cmd"), Err(TransportError::Timeout));
+    }
+
+    #[test]
+    fn latency_is_injectable() {
+        let fixture = fixture(json!({
+            "engine_version": "5.3.0",
+            "latency_ms": 5,
+            "responses": {"cmd": {"stdout": "x"}}
+        }));
+        let start = Instant::now();
+        fixture.run("cmd").unwrap();
+        assert!(start.elapsed() >= Duration::from_millis(4));
     }
 
     #[test]
@@ -347,6 +441,10 @@ mod tests {
             json!({"engine_version": "5", "responses": {"x": {"status": -1}}}),
             json!({"engine_version": "5", "responses": {"x": {"status": 256}}}),
             json!({"engine_version": "5", "responses": {"x": {"stdout": 3}}}),
+            json!({"engine_version": "5", "sequences": {"x": []}}),
+            json!({"engine_version": "5", "sequences": {"x": {}}}),
+            json!({"engine_version": "5", "latency_ms": -1}),
+            json!({"engine_version": "5", "latency_ms": 60001}),
         ] {
             assert!(Fixture::from_value(&value).is_err(), "{value}");
         }

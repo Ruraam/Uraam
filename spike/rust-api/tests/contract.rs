@@ -7,6 +7,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -231,8 +232,125 @@ fn list_packages_classifies_counts_and_keys() {
     assert_eq!(body["user_count"], 2);
     assert_eq!(body["unclassified_count"], 0);
     assert_eq!(body["classification_available"], true);
+    assert_eq!(body["protected_packages"], json!([]));
     let types = body["package_types"].as_object().unwrap();
     assert_eq!(types.len(), body["packages"].as_array().unwrap().len());
+}
+
+#[test]
+fn single_segment_inventory_is_reported_not_swallowed() {
+    let fixture = fixture(json!({
+        "engine_version": "5.3.0",
+        "backend": {"type": "ADB", "serial": "S", "available": true},
+        "responses": {
+            "pm list packages --user 0": {"stdout": "package:android\npackage:com.example.alpha\n"},
+            "pm list packages -s --user 0": {"stdout": "package:android\n"},
+            "pm list packages -3 --user 0": {"stdout": "package:com.example.alpha\n"}
+        }
+    }));
+    let output = run("list-packages", &fixture);
+    assert_eq!(output.code, 0);
+    let body = json_body(&output);
+    assert_eq!(body["packages"], json!(["android", "com.example.alpha"]));
+    assert_eq!(body["protected_packages"], json!(["android"]));
+    assert_eq!(body["package_types"]["android"], "system");
+    assert_eq!(body["package_types"]["com.example.alpha"], "user");
+    assert_eq!(body["count"], 2);
+}
+
+#[test]
+fn mixed_inventory_is_still_refused_whole() {
+    let fixture = fixture(json!({
+        "engine_version": "5.3.0",
+        "backend": {"type": "ADB", "serial": "S", "available": true},
+        "responses": {
+            "pm list packages --user 0": {"stdout": "package:android\npackage:bad-name\n"}
+        }
+    }));
+    let output = run("list-packages", &fixture);
+    assert_eq!(output.code, EXIT_DEVICE);
+    assert_eq!(error_message(&output), MSG_INVENTORY_UNRELIABLE);
+}
+
+#[test]
+fn timeout_is_injectable_and_fails_closed() {
+    let paths_timeout = fixture(json!({
+        "engine_version": "5.3.0",
+        "backend": {"type": "ADB", "serial": "S", "available": true},
+        "responses": {"pm path --user 0 com.example.a": {"timeout": true}}
+    }));
+    let output = run("package-info:com.example.a", &paths_timeout);
+    assert_eq!(output.code, EXIT_DEVICE);
+    assert_eq!(error_message(&output), MSG_PATHS_UNAVAILABLE);
+
+    let dumpsys_timeout = fixture(json!({
+        "engine_version": "5.3.0",
+        "backend": {"type": "ADB", "serial": "S", "available": true},
+        "responses": {
+            "pm path --user 0 com.example.a": {"stdout": "package:/data/app/a/base.apk\n"},
+            "dumpsys package com.example.a": {"timeout": true}
+        }
+    }));
+    let body = json_body(&run("package-info:com.example.a", &dumpsys_timeout)).clone();
+    assert_eq!(body["paths"], json!(["/data/app/a/base.apk"]));
+    assert_eq!(body["version_name"], Value::Null);
+    assert_eq!(body["metadata_limited"], false);
+}
+
+#[test]
+fn latency_injection_is_measured() {
+    let fixture = fixture(json!({
+        "engine_version": "5.3.0",
+        "backend": {"type": "ADB", "serial": "S", "available": true},
+        "latency_ms": 2,
+        "responses": {
+            "pm path --user 0 com.example.a": {"stdout": "package:/data/app/a/base.apk\n"},
+            "dumpsys package com.example.a": {"stdout": "versionName=1\n"}
+        }
+    }));
+    let start = Instant::now();
+    assert_eq!(run("package-info:com.example.a", &fixture).code, 0);
+    assert!(start.elapsed() >= Duration::from_millis(3));
+}
+
+#[test]
+fn contradictory_identity_is_refused_instead_of_mixed() {
+    let fixture = fixture(json!({
+        "engine_version": "5.3.0",
+        "backend": {"type": "ADB", "serial": "S", "available": true},
+        "sequences": {
+            "getprop ro.product.manufacturer": [
+                {"stdout": "Samsung\n"},
+                {"stdout": "Evil\n"}
+            ]
+        },
+        "responses": {"getprop ro.product.model": {"stdout": "X\n"}}
+    }));
+    let output = run("device-info", &fixture);
+    assert_eq!(output.code, EXIT_DEVICE);
+    assert_eq!(json_body(&output)["status"], "error");
+    assert!(error_message(&output).contains("identity changed"));
+}
+
+#[test]
+fn a_second_call_consumes_the_next_scripted_response_and_fails_closed() {
+    let fixture = fixture(json!({
+        "engine_version": "5.3.0",
+        "backend": {"type": "ADB", "serial": "S", "available": true},
+        "sequences": {
+            "pm path --user 0 com.example.a": [
+                {"stdout": "package:/data/app/a/base.apk\n"},
+                {"stdout": "garbage\n"}
+            ]
+        },
+        "responses": {"dumpsys package com.example.a": {"stdout": "versionName=1\n"}}
+    }));
+    let first = run("package-info:com.example.a", &fixture);
+    assert_eq!(first.code, 0);
+    assert_eq!(json_body(&first)["paths"], json!(["/data/app/a/base.apk"]));
+    let second = run("package-info:com.example.a", &fixture);
+    assert_eq!(second.code, EXIT_DEVICE);
+    assert_eq!(json_body(&second)["paths"], Value::Null);
 }
 
 #[test]

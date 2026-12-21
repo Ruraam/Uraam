@@ -17,7 +17,7 @@ from pathlib import Path
 
 import api_diff as differential
 
-RUNS = 31
+RUNS = int(__import__("os").environ.get("RUNS", "31"))
 DEVNULL = subprocess.DEVNULL
 
 

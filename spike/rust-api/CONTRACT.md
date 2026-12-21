@@ -18,9 +18,15 @@ Exactly one argument is required.
 | anything else | `{"status":"error","error":"Unsupported command. Use --help."}`, exit 2 |
 | zero or several arguments | `{"status":"error","error":"Expected exactly one API command. Use --help for usage."}`, exit 2 |
 
-`package-info:<id>` uses the device grammar
+`package-info:<id>` uses the dotted API grammar
 `^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$` (a later segment may start with a
-digit, unlike the profile grammar). Invalid: `{"status":"error","error":"Invalid Android package identifier."}`, exit 2.
+digit, unlike the profile grammar; a single-segment identity is still refused
+here). Invalid: `{"status":"error","error":"Invalid Android package identifier."}`, exit 2.
+
+The *device inventory* grammar is wider: it accepts zero or more dotted
+segments, because a real Android inventory contains framework identities such
+as `package:android`. Inventory validity does not imply selectability or
+mutability; see below.
 
 The API is read-only: no debloat, install, restore, uninstall, disable, or
 shell command is exposed. Unknown/mutating commands are refused with exit 2,
@@ -57,10 +63,17 @@ exit 0.
 | `package_types` | object string → `"system"`/`"user"`/`"unknown"` | one key per package |
 | `classification_available` | boolean | true iff no `unknown` |
 | `system_count`, `user_count`, `unclassified_count` | number | sum equals `count` |
+| `protected_packages` | array of string | additive extension: inventory entries URAAM protects (e.g. `android`) |
 
 `system` and `user` subsets are best-effort: a failed subset query is treated
 as empty, so its packages become `unknown`. A package present in both subsets
 is also `unknown`.
+
+`protected_packages` is the only additive field. The GUI decoder ignores
+unknown keys and already accepts single-segment package identifiers, so it is
+unchanged. Until the separate Bash fix (PR #26) is merged, the differential
+against `main` normalizes this field and marks the single-segment scenarios as
+expected differences; against the fixed Bash oracle there is no divergence.
 
 ### package-info
 
@@ -140,3 +153,9 @@ a non-zero command status. stderr is discarded and never counted.
     returned it.
 12. `pm path` output is line-oriented; CRLF lines are dropped because `\r`
     is not in the path whitelist.
+13. The real S24+ inventory contains `package:android`. Before the fix, the
+    whole inventory was refused (code 5). The inventory grammar now accepts
+    it, `is_whitelisted` reserves it, and `protected_packages` reports it.
+14. A transport that changes a device property between two reads is refused by
+    the Rust identity guard (code 5), while the Bash API would emit mixed
+    metadata. This is a deliberate stricter divergence, never permissive.

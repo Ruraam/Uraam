@@ -23,8 +23,12 @@ trap 'rm -rf "$TMP"' EXIT
 failures=0
 
 export URAAM_TESTING=1 NO_COLOR=1
+# Default is the branch's engine. Point URAAM_BASH_ENGINE at the separate Bash
+# fix checkout to verify the corrected inventory/protection rules; against
+# un-fixed main the single-segment protection cases are expected to differ.
+ENGINE="${URAAM_BASH_ENGINE:-$REPO/uraam.sh}"
 # shellcheck source=/dev/null
-source "$REPO/uraam.sh"
+source "$ENGINE"
 
 if [[ ! -x "$RUST" ]]; then
     echo "missing Rust binary: $RUST (run cargo build --release)" >&2
