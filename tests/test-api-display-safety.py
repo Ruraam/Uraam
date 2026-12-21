@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "GUI"))
-from api_protocol import decode_api_response
+from api_protocol import decode_api_response, display_engine_version
 
 
 class BridgeDisplayStringSafetyTests(unittest.TestCase):
@@ -244,6 +244,27 @@ class BridgeDisplayStringSafetyTests(unittest.TestCase):
             "rom": {"name": "Android", "version": "15"},
         }
         self.assertEqual(self._decode(payload)["model"], "Téléphone Édition")
+
+
+class EngineVersionDisplaySafetyTests(unittest.TestCase):
+    def test_hostile_engine_versions_never_reach_the_interface(self):
+        for value in (
+            "<b>5.3.0</b>",
+            "5.3.0<script>alert(1)</script>",
+            "5.3.0\x00",
+            "5.3.0\x07",
+            "5.3.0\n",
+            "5.3.0\u202e",
+            "5.3.0\u200b",
+            "5.3.0\u2066",
+            "5.3.0 " + "x" * 70,
+        ):
+            displayed = display_engine_version({"version": value})
+            self.assertEqual(displayed, "\u2014", repr(value))
+            self.assertFalse(any(ord(ch) < 32 or ord(ch) in (0x202E, 0x200B, 0x2066) for ch in displayed))
+
+    def test_valid_engine_version_is_returned_unchanged(self):
+        self.assertEqual(display_engine_version({"version": "9.9.9"}), "9.9.9")
 
 
 if __name__ == "__main__":

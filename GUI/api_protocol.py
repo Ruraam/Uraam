@@ -387,6 +387,30 @@ def _validate_status_contract(payload: dict[str, Any]) -> None:
     raise RuntimeError("The bridge returned an 'ok' response with no recognized payload type.")
 
 MAX_ERROR_MESSAGE_CHARS = 2048
+ENGINE_VERSION_PLACEHOLDER = "—"
+MAX_ENGINE_VERSION_CHARS = 64
+_ENGINE_VERSION_PATTERN = re.compile(
+    r"^[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}([.+\-~][A-Za-z0-9.~+]{1,32})?$"
+)
+
+
+def display_engine_version(payload: Any) -> str:
+    """Return a strictly validated engine version, or the neutral placeholder.
+
+    The version always comes from the device-info payload (itself sourced from
+    URAAM_VERSION in uraam.sh); no version is hardcoded in the interface.
+    Accepted form: x.y.z with an optional ASCII suffix (5.3.0, 5.3.0-rc1,
+    5.3.0+deb13, 5.3.0~beta). Anything else -- missing field, wrong type,
+    markup, control characters or bidi overrides -- displays the placeholder.
+    """
+    if not isinstance(payload, dict):
+        return ENGINE_VERSION_PLACEHOLDER
+    value = payload.get("version")
+    if not isinstance(value, str) or len(value) > MAX_ENGINE_VERSION_CHARS:
+        return ENGINE_VERSION_PLACEHOLDER
+    if not _ENGINE_VERSION_PATTERN.fullmatch(value):
+        return ENGINE_VERSION_PLACEHOLDER
+    return value
 
 
 def _bounded_error_message(value: Any, fallback: str) -> str:
