@@ -82,6 +82,8 @@ class Scenario:
         env=None,
         adb_devices=None,
         compare="json",
+        run_as_nobody=False,
+        bash_api=None,
     ):
         self.name = name
         self.args = list(args)
@@ -92,12 +94,16 @@ class Scenario:
         self.env = dict(env or {})
         self.adb_devices = adb_devices
         self.compare = compare
+        self.run_as_nobody = run_as_nobody
+        self.bash_api = bash_api
 
     def fixture(self):
         if self.backend == "ADB":
             backend = {"type": "ADB", "serial": SERIAL, "available": True}
         elif self.backend == "ROOT":
             backend = {"type": "ROOT", "serial": "", "available": True}
+        elif self.backend == "SHIZUKU":
+            backend = {"type": "SHIZUKU", "serial": "", "available": True}
         else:
             backend = None
         data = {
@@ -107,8 +113,8 @@ class Scenario:
         }
         if self.adb_devices is not None:
             data["adb_devices"] = self.adb_devices
-        elif self.backend == "ROOT":
-            # ROOT scenarios must not be shadowed by a usable ADB mock.
+        elif self.backend in ("ROOT", "SHIZUKU"):
+            # These scenarios must not be shadowed by a usable ADB mock.
             data["adb_devices"] = "List of devices attached\n"
         return data
 
@@ -142,6 +148,21 @@ MOCK_SU = r'''#!/usr/bin/env bash
 exec bash -c "$2"
 '''
 
+MOCK_SU_DENY = r'''#!/usr/bin/env bash
+exit 1
+'''
+
+MOCK_RISH = r'''#!/usr/bin/env bash
+if [[ "${1:-}" == "-c" && -n "${2:-}" ]]; then
+    exec bash -c "$2"
+fi
+if (($# == 0)); then
+    IFS= read -r handshake || exit 1
+    [[ "$handshake" == "exit" ]] && exit 0
+fi
+exit 2
+'''
+
 MOCK_DEVICE_COMMAND = r'''#!/usr/bin/env python3
 import json, os, sys
 fixture = json.load(open(os.environ["MOCK_FIXTURE"], encoding="utf-8"))
@@ -159,14 +180,18 @@ def write_mockbin(directory: Path, backend: str) -> None:
     adb = directory / "adb"
     adb.write_text(MOCK_ADB, encoding="utf-8")
     adb.chmod(0o755)
-    if backend == "ROOT":
+    if backend in ("ROOT", "SHIZUKU"):
         su = directory / "su"
-        su.write_text(MOCK_SU, encoding="utf-8")
+        su.write_text(MOCK_SU if backend == "ROOT" else MOCK_SU_DENY, encoding="utf-8")
         su.chmod(0o755)
         for name in ("getprop", "pm", "dumpsys"):
             path = directory / name
             path.write_text(MOCK_DEVICE_COMMAND, encoding="utf-8")
             path.chmod(0o755)
+    if backend == "SHIZUKU":
+        rish = directory / "rish"
+        rish.write_text(MOCK_RISH, encoding="utf-8")
+        rish.chmod(0o755)
 
 
 def prepare_scenario(scenario: Scenario, workspace: Path):
@@ -190,7 +215,7 @@ def prepare_scenario(scenario: Scenario, workspace: Path):
     )
     if scenario.backend == "ADB":
         env["ANDROID_SERIAL"] = SERIAL
-    elif scenario.backend == "ROOT":
+    elif scenario.backend in ("ROOT", "SHIZUKU"):
         env["PREFIX"] = str(workspace / "com.termux" / "files" / "usr")
     for key, value in scenario.env.items():
         if value is None:
@@ -203,9 +228,19 @@ def prepare_scenario(scenario: Scenario, workspace: Path):
 def run_scenario(scenario: Scenario, workspace: Path):
     env, fixture_path = prepare_scenario(scenario, workspace)
 
+    bash_command = ["bash", str(scenario.bash_api or BASH_API), *scenario.args]
+    if scenario.run_as_nobody:
+        bash_command = [
+            "setpriv",
+            "--reuid=65534",
+            "--regid=65534",
+            "--clear-groups",
+            *bash_command,
+        ]
+    bash_cwd = scenario.bash_api.parent if scenario.run_as_nobody else REPO
     bash = subprocess.run(
-        ["bash", str(BASH_API), *scenario.args],
-        cwd=REPO,
+        bash_command,
+        cwd=bash_cwd,
         env=env,
         capture_output=True,
         text=True,
@@ -322,6 +357,34 @@ def scenarios():
     )
     add("package-info full", ["package-info:com.example.alpha"])
     add("package-info ROOT", ["package-info:com.example.alpha"], backend="ROOT")
+    # SHIZUKU needs a non-root uid. The harness re-executes the Bash oracle as
+    # `nobody` with a world-readable copy of the two scripts; the Rust side is
+    # unaffected. `id -u` is 0 in the proot, so without this trick ROOT wins.
+    shizuku_oracle = os.environ.get("URAAM_SHIZUKU_ORACLE")
+    if shizuku_oracle:
+        shizuku_oracle = Path(shizuku_oracle)
+        if shizuku_oracle.exists():
+            add(
+                "device-info SHIZUKU",
+                ["device-info"],
+                backend="SHIZUKU",
+                run_as_nobody=True,
+                bash_api=shizuku_oracle / "uraam-api.sh",
+            )
+            add(
+                "list-packages SHIZUKU",
+                ["list-packages"],
+                backend="SHIZUKU",
+                run_as_nobody=True,
+                bash_api=shizuku_oracle / "uraam-api.sh",
+            )
+            add(
+                "package-info SHIZUKU",
+                ["package-info:com.example.alpha"],
+                backend="SHIZUKU",
+                run_as_nobody=True,
+                bash_api=shizuku_oracle / "uraam-api.sh",
+            )
     add("package-info split", ["package-info:com.example.split"], responses={
         "pm path --user 0 com.example.split": {
             "stdout": "package:/data/app/x/base.apk\npackage:/data/app/x/split_config.arm64_v8a.apk\n"
@@ -424,6 +487,7 @@ def main() -> int:
         "divergences": [],
     }
     workspace = Path(tempfile.mkdtemp(prefix="uraam-api-diff-"))
+    workspace.chmod(0o755)
     try:
         for index, scenario in enumerate(cases):
             case_dir = workspace / str(index)

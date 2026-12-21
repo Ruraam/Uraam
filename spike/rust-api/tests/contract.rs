@@ -460,6 +460,25 @@ fn failed_dumpsys_keeps_paths_and_does_not_claim_a_limit() {
 }
 
 #[test]
+fn nul_bytes_are_dropped_before_the_dumpsys_limit_is_checked() {
+    let fixture = fixture(json!({
+        "engine_version": "5.3.0",
+        "backend": {"type": "ADB", "serial": "S", "available": true},
+        "responses": {
+            "pm path --user 0 com.example.a": {"stdout": "package:/data/app/a/base.apk\n"},
+            // 17 raw bytes, 16 after the NUL drop that Bash performs when it
+            // assigns the captured bytes to a variable.
+            "dumpsys package com.example.a": {"stdout": "versionName=1\u{0}.0\n"}
+        }
+    }));
+    let limits = Limits::from_values(None, Some("16"), None);
+    let output = run_with("package-info:com.example.a", &fixture, &limits);
+    let body = json_body(&output);
+    assert_eq!(body["metadata_limited"], false);
+    assert_eq!(body["version_name"], "1.0");
+}
+
+#[test]
 fn dumpsys_status_126_is_reported_as_metadata_limited() {
     let fixture = fixture(json!({
         "engine_version": "5.3.0",
