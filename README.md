@@ -69,8 +69,8 @@ Remove or disable unwanted Android apps for user 0 without flashing firmware or 
 - **Timeouts and transport checks:** bounded device commands and backend health checks prevent a stalled or disconnected session from silently continuing a batch.
 - **Backup / restore lists:** save packages missing for Android user 0 and ask Android to re-enable/reinstall existing system package records.
 - **Batch APK installation:** install APK files placed in the configured Apps directory.
-- **Logs and updater:** inspect operation logs and use the built-in updater where supported.
-- **Optional desktop foundation:** an experimental GTK4 frontend can display device status and the installed user-0 package inventory; the Bash CLI remains the complete interface for package operations.
+- **Logs and updater:** inspect operation logs and update from the latest release without a GitHub account; downloads are checked against the published SHA-256 before installation.
+- **Optional desktop foundation:** an experimental GTK4 frontend can display device status, the engine version reported by the API and the installed user-0 package inventory; the Bash CLI remains the complete interface for package operations.
 
 ## Screenshots
 
@@ -108,6 +108,8 @@ bash <(curl -fsSL https://raw.githubusercontent.com/Ruraam/Uraam/main/installer.
 
 If curl is unavailable, download `installer.sh` from this repository and run it locally with Bash. On Linux desktops, the installer asks whether to install the optional GTK4 desktop frontend. Choosing No keeps the Bash-only installation unchanged. Termux remains CLI-only.
 
+Installing, updating and validating profiles require **no GitHub account, token or API quota**: URAAM resolves the latest release through GitHub's public release redirect and downloads public assets. A local/offline path always remains available (a user-provided `.deb` or source bundle).
+
 ### Debian / Ubuntu and Debup
 
 Via **[Debup](https://github.com/Ruraam/debup)**
@@ -125,13 +127,24 @@ dbp -s Ruraam/Uraam
 Select option 1 for APT repository installation or 2 directly from Github Releases page.
 
 **Manual Installation:**
-Use the latest `.deb` asset from the [GitHub Releases](https://github.com/Ruraam/Uraam/releases) page:
+Use the latest assets from the [GitHub Releases](https://github.com/Ruraam/Uraam/releases) page. Asset names are deterministic:
+
+- Debian / Ubuntu: `uraam-debian_VERSION_all.deb`
+- Termux: `uraam-termux_VERSION_all.deb`
 
 ```bash
 sudo apt install ./uraam-debian_VERSION_all.deb
 ```
 
-Replace the filename with the exact asset downloaded. APT resolves declared package dependencies. To get the interactive GUI opt-in, GTK4 dependency installation and desktop-menu registration, use the universal installer above; a direct `.deb` installation does not enable the optional GUI menu entry automatically.
+Replace `VERSION` with the release version. APT resolves declared package dependencies. To get the interactive GUI opt-in, GTK4 dependency installation and desktop-menu registration, use the universal installer above; a direct `.deb` installation does not enable the optional GUI menu entry automatically.
+
+Every release also publishes `SHA256SUMS` (covering both `.deb` files and `uraam-source_VERSION.tar.gz`). Download it next to the assets and verify:
+
+```bash
+sha256sum -c SHA256SUMS
+```
+
+A matching checksum proves integrity - the file is the one the release published - not authenticity: the manifest is hosted with the assets and no signature is published yet.
 
 ### Run from a clone
 
@@ -145,7 +158,7 @@ bash ./uraam.sh
 
 During installation, choose **Yes** when the installer asks whether to install URAAM Desktop. On Debian/Ubuntu, it installs the GTK4 runtime dependencies and registers **URAAM Desktop** in the applications menu with the official SVG icon. The standalone Linux installer provides the same integration under `/usr/local`. Termux remains Bash-only.
 
-You can also install the frontend dependencies manually and launch `uraam-gui`. The current GUI displays device identity and the installed Android user-0 package inventory; debloat and other package-changing workflows remain in the Bash interface. See [URAAM Desktop architecture](Docs/GUI-Architecture.md) for the API boundary and current limitations.
+You can also install the frontend dependencies manually and launch `uraam-gui`. The current GUI displays device identity, the engine version reported by the API and the installed Android user-0 package inventory; debloat and other package-changing workflows remain in the Bash interface. See [URAAM Desktop architecture](Docs/GUI-Architecture.md) for the API boundary and current limitations.
 
 Do not run an unreviewed script as root. Use the least-privileged backend that meets your needs.
 
@@ -230,7 +243,7 @@ French introduction: [Présentation et démarrage en français](Docs/README.fr.m
 
 ## Development and tests
 
-The repository includes shell-safety, preview/dry-run, interrupted-process and metadata validation tests. On a Debian/Ubuntu development host:
+The repository includes shell-safety, preview/dry-run, interrupted-process, metadata and offline profile-validation tests. On a Debian/Ubuntu development host:
 
 ```bash
 sudo apt-get update
@@ -238,9 +251,12 @@ sudo apt-get install --yes bash jq shellcheck python3
 bash -n uraam.sh
 shellcheck --severity=error uraam.sh tests/*.sh
 python3 tests/validate_uad_metadata.py
+python3 scripts/validate-debloat-json.py
 bash tests/test-preview-dry-run.sh
 bash tests/test-interrupted-process.sh
 ```
+
+`scripts/validate-debloat-json.py` checks every curated profile against the bundled UAD-NG catalogue and works entirely offline; no network access is required.
 
 The tests use mocks. They do **not** replace testing with a real Android device, each supported backend, or every host operating system. See the workflow files under `.github/workflows/` for the CI commands.
 

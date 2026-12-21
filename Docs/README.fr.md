@@ -12,11 +12,15 @@ URAAM (Universal Ruvomain ADB App Manager) est un outil libre sous GPL-3.0 pour 
 - Désactivation ou désinstallation pour l'utilisateur Android 0, avec confirmation explicite.
 - Export et restauration de listes de paquets système encore disponibles sur l'appareil.
 - Installation groupée de fichiers APK.
-- Interface GTK4 expérimentale pour consulter l'identité de l'appareil et l'inventaire des paquets. Les opérations de modification restent dans le terminal.
+- Mise à jour depuis la dernière release sans compte GitHub, avec vérification SHA-256 avant installation.
+- Validation hors ligne des profils contre le catalogue UAD-NG embarqué.
+- Interface GTK4 expérimentale pour consulter l'identité de l'appareil, la version réelle du moteur et l'inventaire des paquets. Les opérations de modification restent dans le terminal.
 
 ## Installation
 
 Sous Debian ou Ubuntu, télécharger le paquet .deb depuis les releases et utiliser APT avec le nom exact du fichier téléchargé.
+
+Aucun compte GitHub, token ni quota d'API n'est nécessaire pour installer, mettre à jour ou valider les profils ; un chemin local/hors ligne reste toujours possible (.deb local ou bundle source). Les noms d'assets sont déterministes : `uraam-debian_VERSION_all.deb` (Debian/Ubuntu) et `uraam-termux_VERSION_all.deb` (Termux). Télécharger aussi `SHA256SUMS` et vérifier avec `sha256sum -c SHA256SUMS` : cela prouve l'intégrité, pas l'authenticité (aucune signature publiée à ce jour).
 
 Sous Termux ou Linux, consulter le [guide d'installation](../README.md#install). Examiner le script avant de l'exécuter. Termux utilise l'interface en ligne de commande.
 
