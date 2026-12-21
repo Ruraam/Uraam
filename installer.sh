@@ -16,8 +16,7 @@ REPO_OWNER="Ruraam"
 REPO_NAME="Uraam"
 BRANCH="main"
 REPO_URL="https://github.com/${REPO_OWNER}/${REPO_NAME}"
-API_URL="https://api.github.com/repos/${REPO_OWNER}/${REPO_NAME}/releases/latest"
-RAW_SCRIPT_URL="https://raw.githubusercontent.com/${REPO_OWNER}/${REPO_NAME}/${BRANCH}/uraam.sh"
+RELEASE_PAGE_URL="${REPO_URL}/releases/latest"
 SOURCE_ARCHIVE_URL="https://codeload.github.com/${REPO_OWNER}/${REPO_NAME}/tar.gz/refs/heads/${BRANCH}"
 TERMUX_DEFAULT_PREFIX="/data/data/com.termux/files/usr"
 # Sandbox override used by the layout tests; empty in normal installations.
@@ -133,6 +132,60 @@ run_with_spinner() {
 
 have_command() {
     command -v "$1" >/dev/null 2>&1
+}
+
+# ------------------------------------------------------------------------------
+# Release resolution without the GitHub API
+# ------------------------------------------------------------------------------
+# The stable /releases/latest redirect names the current tag. It needs no
+# account, token or API quota, unlike api.github.com.
+resolve_latest_release_tag() {
+    local effective
+    effective="$(curl --fail --location --silent --show-error --retry 2 \
+        --connect-timeout 15 --max-time 45 \
+        --output /dev/null --write-out '%{url_effective}' "$RELEASE_PAGE_URL")" || return 1
+    case "$effective" in
+        */releases/tag/*) printf '%s\n' "${effective##*/}" ;;
+        *) return 1 ;;
+    esac
+}
+
+# Deterministic asset names replace GitHub asset listing, which could select
+# the Termux package on a Debian host depending on asset order.
+release_asset_name() {
+    local version="$1"
+    if [[ "$IS_TERMUX" == true ]]; then
+        printf 'uraam-termux_%s_all.deb\n' "$version"
+    else
+        printf 'uraam-debian_%s_all.deb\n' "$version"
+    fi
+}
+
+# Debian version ordering when dpkg is available; numeric-suffix fallback.
+version_compare() {
+    local remote="$1" op="$2" local_ver="$3" sorted
+    if have_command dpkg; then
+        dpkg --compare-versions "$remote" "$op" "$local_ver" 2>/dev/null
+        return $?
+    fi
+    sorted="$(printf '%s\n%s\n' "$local_ver" "$remote" | sort -V | tail -n1)"
+    case "$op" in
+        gt) [[ "$remote" != "$local_ver" && "$sorted" == "$remote" ]] ;;
+        ge) [[ "$sorted" == "$remote" ]] ;;
+        eq) [[ "$remote" == "$local_ver" ]] ;;
+        lt) [[ "$remote" != "$local_ver" && "$sorted" == "$local_ver" ]] ;;
+        le) [[ "$sorted" == "$local_ver" ]] ;;
+        *) return 2 ;;
+    esac
+}
+
+installed_deb_version() {
+    local package_name version=""
+    have_command dpkg-query || return 0
+    for package_name in uraam uraam-debian; do
+        version="$(dpkg-query -W -f='${Version}' "$package_name" 2>/dev/null || true)"
+        [[ -n "$version" ]] && { printf '%s\n' "${version#v}"; return 0; }
+    done
 }
 
 run_as_root() {
@@ -554,6 +607,35 @@ EOF
 # ------------------------------------------------------------------------------
 # Debian Package Mode
 # ------------------------------------------------------------------------------
+install_deb_package() {
+    local deb="$1"
+    if have_command apt-get; then
+        run_as_root apt-get install -y "$deb"
+    elif have_command dpkg; then
+        run_as_root dpkg -i "$deb"
+    else
+        log_error "Neither apt-get nor dpkg is available to install the package."
+        return 1
+    fi
+}
+
+# Local package fallback: no GitHub account, token or network is required.
+offer_local_deb_install() {
+    local local_deb="${URAAM_LOCAL_DEB:-}"
+    if [[ -z "$local_deb" ]]; then
+        printf '  A local URAAM .deb can still be installed without network.\n'
+        read -r -p "  Path to a local .deb (empty to cancel): " local_deb || true
+    fi
+    [[ -n "$local_deb" ]] || return 1
+    [[ -r "$local_deb" ]] || { log_error "Local package is not readable: $local_deb"; return 1; }
+    if ! have_command dpkg-deb || ! dpkg-deb --info "$local_deb" >/dev/null 2>&1; then
+        log_error "Not a valid Debian package: $local_deb"
+        return 1
+    fi
+    log_step "Installing local package: ${local_deb}"
+    install_deb_package "$local_deb"
+}
+
 deb_uraam() {
     show_logo
 
@@ -567,30 +649,21 @@ deb_uraam() {
     log_step "${BOLD}URAAM Debian Architecture Maintenance${NC}"
     printf '\n'
 
-    local release_json latest_tag remote_ver local_ver deb_url tmp_deb
+    local latest_tag remote_ver local_ver deb_name deb_url tmp_deb
 
-    log_info "Connecting to GitHub Releases API..."
-    if ! release_json="$(curl --fail --location --silent --show-error --retry 2 --connect-timeout 15 \
-        -H "Accept: application/vnd.github+json" -H "User-Agent: URAAM-Installer" "$API_URL")"; then
-        log_error "API endpoint unreachable."
-        pause_menu
-        return 1
-    fi
-
-    latest_tag="$(jq -r '.tag_name // empty' <<< "$release_json" 2>/dev/null)"
-    if [[ -z "$latest_tag" ]]; then
-        log_error "API rate-limit exceeded or invalid release schema."
+    log_info "Resolving the latest release from the stable release redirect..."
+    if ! latest_tag="$(resolve_latest_release_tag)"; then
+        log_error "Unable to resolve the latest URAAM release (no GitHub API is used)."
+        log_info "The existing installation was not changed."
+        if offer_local_deb_install; then
+            pause_menu
+            return 0
+        fi
         pause_menu
         return 1
     fi
     remote_ver="${latest_tag#v}"
-
-    local_ver=""
-    if have_command dpkg-query; then
-        local_ver="$(dpkg-query -W -f='${Version}' uraam 2>/dev/null || true)"
-        [[ -n "$local_ver" ]] || local_ver="$(dpkg-query -W -f='${Version}' uraam-debian 2>/dev/null || true)"
-    fi
-    local_ver="${local_ver#v}"
+    local_ver="$(installed_deb_version)"
 
     msg "  ╭────────────────────────────────────────╮"
     printf "  │  Installed version : %-18s│\n" "${local_ver:-None}"
@@ -598,30 +671,29 @@ deb_uraam() {
     msg "  ╰────────────────────────────────────────╯"
     printf '\n'
 
-    if [[ -n "$local_ver" ]] && dpkg --compare-versions "$local_ver" ge "$remote_ver" 2>/dev/null; then
-        log_success "Current system runtime is strictly up-to-date."
-        if confirm_yes "Install dependencies for optional URAAM Desktop (GTK4 GUI)?"; then
-            if [[ -x /usr/bin/uraam-gui && -r /usr/share/uraam/GUI/main.py ]]; then
-                gui_dependencies && register_deb_gui && log_success "URAAM Desktop dependencies are ready."
-            else
-                log_warn "This package does not include URAAM Desktop. Update to a release with GUI integration first."
-            fi
+    if [[ -n "$local_ver" ]]; then
+        if version_compare "$remote_ver" lt "$local_ver"; then
+            log_warn "Latest published release (${latest_tag}) is older than the installed ${local_ver}; downgrade refused."
+            pause_menu
+            return 0
         fi
-        pause_menu
-        return 0
+        if version_compare "$remote_ver" eq "$local_ver"; then
+            log_success "Current system runtime is strictly up-to-date."
+            if confirm_yes "Install dependencies for optional URAAM Desktop (GTK4 GUI)?"; then
+                if [[ -x /usr/bin/uraam-gui && -r /usr/share/uraam/GUI/main.py ]]; then
+                    gui_dependencies && register_deb_gui && log_success "URAAM Desktop dependencies are ready."
+                else
+                    log_warn "This package does not include URAAM Desktop. Update to a release with GUI integration first."
+                fi
+            fi
+            pause_menu
+            return 0
+        fi
     fi
 
-    deb_url="$(jq -r '
-        [.assets[]? |
-        select(.name | test("uraam(-debian)?[^/]*\\.deb$"; "i")) |
-        .browser_download_url][0] // empty
-    ' <<< "$release_json" 2>/dev/null)"
-
-    if [[ -z "$deb_url" ]]; then
-        log_error "Missing compiled Debian (.deb) asset for build ${latest_tag}."
-        pause_menu
-        return 1
-    fi
+    deb_name="$(release_asset_name "$remote_ver")"
+    deb_url="${REPO_URL}/releases/download/${latest_tag}/${deb_name}"
+    log_info "Selected package: ${BOLD}${deb_name}${NC}"
 
     if ! confirm_yes "Download and apply update package (${BOLD}${latest_tag}${NC})?"; then
         log_warn "Operation interrupted."
@@ -635,20 +707,24 @@ deb_uraam() {
 
     if ! curl --fail --location --show-error --retry 2 --connect-timeout 15 --progress-bar -o "$tmp_deb" "$deb_url"; then
         rm -f -- "$tmp_deb"
-        log_error "Download transmission lost."
+        log_error "Download failed; the installed version was not changed."
+        if offer_local_deb_install; then
+            pause_menu
+            return 0
+        fi
         pause_menu
         return 1
     fi
 
     if ! have_command dpkg-deb || ! dpkg-deb --info "$tmp_deb" >/dev/null 2>&1; then
         rm -f -- "$tmp_deb"
-        log_error "Corrupted package control headers."
+        log_error "Corrupted package control headers; the installed version was not changed."
         pause_menu
         return 1
     fi
 
     log_step "Injecting into APT package database..."
-    if run_as_root apt-get install -y "$tmp_deb"; then
+    if install_deb_package "$tmp_deb"; then
         rm -f -- "$tmp_deb"
         log_success "URAAM successfully updated to ${BOLD}${latest_tag}${NC}."
         if confirm_yes "Install optional URAAM Desktop (GTK4 GUI)?"; then

@@ -71,8 +71,9 @@ LOGD_DIR="$USER_DATA_DIR/Logs/debloat"
 LOGB_DIR="$USER_DATA_DIR/Logs/backup"
 LOGR_DIR="$USER_DATA_DIR/Logs/restore"
 
-REPO_URL="https://github.com/Ruraam/Uraam"
-BRANCH="main"
+REPO_OWNER="Ruraam"
+REPO_NAME="Uraam"
+REPO_URL="https://github.com/${REPO_OWNER}/${REPO_NAME}"
 EXEC_TYPE=""
 CURRENT_MODEL=""
 LOGFILE=""
@@ -1539,6 +1540,80 @@ vl_menu() {
 # Update engine
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# Release resolution without the GitHub API
+# ---------------------------------------------------------------------------
+# The stable /releases/latest redirect names the current tag. Unlike the
+# api.github.com endpoint it needs no account, token or shared API quota.
+resolve_latest_release_tag() {
+    local effective repo_path
+    repo_path="${REPO_URL#https://github.com/}"
+    repo_path="${repo_path%.git}"
+    effective="$(curl --fail --location --silent --show-error --retry 2 \
+        --connect-timeout 15 --max-time 45 \
+        --output /dev/null --write-out '%{url_effective}' \
+        "https://github.com/${repo_path}/releases/latest")" || return 1
+    case "$effective" in
+        */releases/tag/*) printf '%s\n' "${effective##*/}" ;;
+        *) return 1 ;;
+    esac
+}
+
+# Deterministic asset names: never infer the Debian package from an unordered
+# GitHub asset list that may contain the Termux package first.
+release_asset_name() {
+    local version="$1"
+    if is_termux; then
+        printf 'uraam-termux_%s_all.deb\n' "$version"
+    else
+        printf 'uraam-debian_%s_all.deb\n' "$version"
+    fi
+}
+
+# Debian version ordering when dpkg is available; numeric-suffix fallback.
+version_compare() {
+    local remote="$1" op="$2" local_ver="$3" sorted
+    if command -v dpkg >/dev/null 2>&1; then
+        dpkg --compare-versions "$remote" "$op" "$local_ver" 2>/dev/null
+        return $?
+    fi
+    sorted="$(printf '%s\n%s\n' "$local_ver" "$remote" | sort -V | tail -n1)"
+    case "$op" in
+        gt) [[ "$remote" != "$local_ver" && "$sorted" == "$remote" ]] ;;
+        ge) [[ "$sorted" == "$remote" ]] ;;
+        eq) [[ "$remote" == "$local_ver" ]] ;;
+        lt) [[ "$remote" != "$local_ver" && "$sorted" == "$local_ver" ]] ;;
+        le) [[ "$sorted" == "$local_ver" ]] ;;
+        *) return 2 ;;
+    esac
+}
+
+installed_deb_version() {
+    local package_name version=""
+    command -v dpkg-query >/dev/null 2>&1 || return 0
+    for package_name in uraam uraam-debian; do
+        version="$(dpkg-query -W -f='${Version}' "$package_name" 2>/dev/null || true)"
+        [[ -n "$version" ]] && { printf '%s\n' "${version#v}"; return 0; }
+    done
+}
+
+# Local package fallback: no GitHub account, token, API quota or network.
+offer_local_deb_update() {
+    local local_deb="${URAAM_LOCAL_DEB:-}" installer_cmd=()
+    if [[ -z "$local_deb" ]]; then
+        printf 'A local URAAM .deb can still be installed without network.\n'
+        read -r -p "Path to a local .deb (empty to cancel): " local_deb || true
+    fi
+    [[ -n "$local_deb" ]] || return 1
+    [[ -r "$local_deb" ]] || { err "Local package is not readable: $local_deb"; return 1; }
+    if ! command -v dpkg-deb >/dev/null 2>&1 || ! dpkg-deb --info "$local_deb" >/dev/null 2>&1; then
+        err "Not a valid Debian package: $local_deb"
+        return 1
+    fi
+    if [[ "$(id -u)" -eq 0 ]]; then installer_cmd=(apt-get); else installer_cmd=(sudo apt-get); fi
+    "${installer_cmd[@]}" install -y "$local_deb"
+}
+
 update_uraam() {
     show_logo
     msg "${BLUE}========================================${NC}"
@@ -1549,19 +1624,35 @@ update_uraam() {
     command -v curl >/dev/null 2>&1 || { err "curl is required."; return 1; }
     command -v jq >/dev/null 2>&1 || { err "jq is required."; return 1; }
 
-    local target_bin="$SOURCE"
-    local raw_url="https://raw.githubusercontent.com/Ruraam/Uraam/main/uraam.sh"
-    local metadata_url="https://raw.githubusercontent.com/Ruraam/Uraam/main/Configs/uad/uad_lists.json"
-    local metadata_target="$SCRIPT_DIR/Configs/uad/uad_lists.json"
-    local metadata_dir="$SCRIPT_DIR/Configs/uad"
+    local target_bin="$SOURCE" latest_tag remote_ver raw_base raw_url metadata_url
+    local metadata_target="$URAAM_SHARE_DIR/Configs/uad/uad_lists.json"
+    local metadata_dir="$URAAM_SHARE_DIR/Configs/uad"
     local tmp_file tmp_metadata
+
+    latest_tag="$(resolve_latest_release_tag)" || {
+        err "Unable to resolve the latest release tag (no GitHub API, account or token is used)."
+        return 1
+    }
+    remote_ver="${latest_tag#v}"
+    if ! version_compare "$remote_ver" gt "$URAAM_VERSION"; then
+        if version_compare "$remote_ver" eq "$URAAM_VERSION"; then
+            ok "URAAM is already up to date (${URAAM_VERSION})."
+        else
+            err "Downgrade to ${remote_ver} refused (installed: ${URAAM_VERSION})."
+        fi
+        return 0
+    fi
+    raw_base="https://raw.githubusercontent.com/${REPO_OWNER}/${REPO_NAME}/${latest_tag}"
+    raw_url="${raw_base}/uraam.sh"
+    metadata_url="${raw_base}/Configs/uad/uad_lists.json"
+    info "Updating from ${URAAM_VERSION} to ${remote_ver} (${latest_tag})."
 
     tmp_file="$(mktemp)" || return 1
     tmp_metadata="$(mktemp)" || { rm -f "$tmp_file"; return 1; }
 
     if ! curl -fL --retry 2 --connect-timeout 15 --max-time 180 "$raw_url" -o "$tmp_file"; then
         rm -f "$tmp_file" "$tmp_metadata"
-        err "Script download failed."
+        err "Script download failed; current installation was not changed."
         return 1
     fi
     if ! curl -fL --retry 2 --connect-timeout 15 --max-time 180 "$metadata_url" -o "$tmp_metadata"; then
@@ -1580,7 +1671,7 @@ update_uraam() {
         return 1
     }
 
-    if [[ -w "$SCRIPT_DIR" ]]; then
+    if [[ -w "$metadata_dir" || -w "$(dirname "$metadata_dir")" ]]; then
         if ! mkdir -p "$metadata_dir" ||
             ! install -m 0644 "$tmp_metadata" "$metadata_target" ||
             ! install -m 0755 "$tmp_file" "$target_bin"; then
@@ -1626,39 +1717,34 @@ check_and_update() {
     ensure_jq || return 1
     command -v curl >/dev/null 2>&1 || { err "curl is required."; return 1; }
 
-    local repo_path api_url release_json latest_tag remote_ver local_ver deb_url tmp_deb
-    repo_path="${REPO_URL#https://github.com/}"
-    repo_path="${repo_path%.git}"
-    api_url="https://api.github.com/repos/${repo_path}/releases/latest"
-
-    release_json="$(curl -fsSL --retry 2 -H 'Accept: application/vnd.github+json' \
-        -H 'User-Agent: URAAM-Updater' "$api_url")" || {
-        err "Unable to contact GitHub release API."
+    local latest_tag remote_ver local_ver deb_name deb_url tmp_deb
+    latest_tag="$(resolve_latest_release_tag)" || {
+        err "Unable to resolve the latest URAAM release (no GitHub API is used)."
+        info "The existing installation was not changed."
+        if offer_local_deb_update; then pause; return 0; fi
         pause
         return 1
     }
-
-    latest_tag="$(jq -r '.tag_name // empty' <<< "$release_json")"
-    [[ -n "$latest_tag" ]] || {
-        err "No published GitHub release found."
-        jq -r '.message // empty' <<< "$release_json"
-        pause
-        return 1
-    }
-
     remote_ver="${latest_tag#v}"
-    local_ver="$(dpkg-query -W -f='${Version}' uraam 2>/dev/null || \
-        dpkg-query -W -f='${Version}' uraam-debian 2>/dev/null || true)"
-    local_ver="${local_ver#v}"
+    local_ver="$(installed_deb_version)"
     printf 'Installed: %s\nLatest:    %s\n' "${local_ver:-unknown}" "$remote_ver"
-    [[ "$local_ver" == "$remote_ver" ]] && { ok "URAAM is up to date."; pause; return 0; }
 
-    deb_url="$(jq -r '.assets[]? | select(.name | test("uraam-debian.*\\.deb$")) | .browser_download_url' <<< "$release_json" | head -n1)"
-    [[ -n "$deb_url" && "$deb_url" != null ]] || {
-        err "A new release exists, but no uraam-debian .deb asset was found."
-        pause
-        return 1
-    }
+    if [[ -n "$local_ver" ]]; then
+        if version_compare "$remote_ver" lt "$local_ver"; then
+            err "Latest published release (${latest_tag}) is older than the installed ${local_ver}; downgrade refused."
+            pause
+            return 0
+        fi
+        if version_compare "$remote_ver" eq "$local_ver"; then
+            ok "URAAM is up to date."
+            pause
+            return 0
+        fi
+    fi
+
+    deb_name="$(release_asset_name "$remote_ver")"
+    deb_url="${REPO_URL}/releases/download/${latest_tag}/${deb_name}"
+    info "Selected package: ${deb_name}"
 
     read -r -p "Install version $latest_tag? [y/N]: " confirm
     [[ "$confirm" =~ ^[yY]$ ]] || { warn "Update cancelled."; return 0; }
@@ -1666,7 +1752,8 @@ check_and_update() {
     tmp_deb="$(mktemp --suffix=.deb)" || return 1
     if ! curl -fL --retry 2 --connect-timeout 15 "$deb_url" -o "$tmp_deb"; then
         rm -f "$tmp_deb"
-        err "Package download failed."
+        err "Package download failed; the installed version was not changed."
+        if offer_local_deb_update; then pause; return 0; fi
         return 1
     fi
     if ! dpkg-deb --info "$tmp_deb" >/dev/null 2>&1; then
