@@ -42,12 +42,13 @@ jobs:
           bash -n tests/test-interrupted-process.sh
           bash -n tests/test-installer-layouts.sh
           bash -n tests/test-release-resolution.sh
+          bash -n tests/test-install-restore-safety.sh
           python3 -m py_compile tests/validate_uad_metadata.py
           python3 -m py_compile scripts/validate-debloat-json.py
           python3 -m py_compile tests/test-validate-debloat-json.py
 
       - name: Run ShellCheck
-        run: shellcheck --severity=error uraam.sh tests/test-preview-dry-run.sh tests/test-interrupted-process.sh tests/test-installer-layouts.sh tests/test-release-resolution.sh
+        run: shellcheck --severity=error uraam.sh tests/test-preview-dry-run.sh tests/test-interrupted-process.sh tests/test-installer-layouts.sh tests/test-release-resolution.sh tests/test-install-restore-safety.sh
 
       - name: Validate bundled UAD-NG metadata
         run: python3 tests/validate_uad_metadata.py
@@ -63,6 +64,9 @@ jobs:
 
       - name: Test release resolution and update decisions
         run: bash tests/test-release-resolution.sh
+
+      - name: Test APK install and restore safety parity
+        run: bash tests/test-install-restore-safety.sh
 
       - name: Test recovery after abrupt process termination
         run: bash tests/test-interrupted-process.sh
