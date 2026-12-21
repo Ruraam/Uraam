@@ -418,27 +418,50 @@ run_device() {
 
 # Run potentially blocking device commands with a bounded host-side timeout.
 # GNU timeout is available via coreutils; macOS users can install gtimeout.
+COMMAND_TIMED_OUT=0
 DEVICE_COMMAND_TIMED_OUT=0
-run_device_bounded() {
-    local seconds timeout_bin candidate candidate_path status command_string
-    DEVICE_COMMAND_TIMED_OUT=0
-    seconds="${URAAM_DEVICE_TIMEOUT:-30}"
+HOST_COMMAND_TIMED_OUT=0
+
+bounded_timeout_seconds() {
+    local seconds="${URAAM_DEVICE_TIMEOUT:-30}"
     if [[ ! "$seconds" =~ ^[1-9][0-9]*$ ]] || (( seconds > 300 )); then
         err "URAAM_DEVICE_TIMEOUT must be an integer between 1 and 300 seconds."
-        return 125
+        return 1
     fi
-    # BusyBox and other reduced timeout implementations may not support the
-    # GNU signal/kill-after interface. Probe locally before sending anything
-    # to Android, and fall back from timeout to gtimeout when available.
-    timeout_bin=""
+    printf '%s\n' "$seconds"
+}
+
+# BusyBox and other reduced timeout implementations may not support the GNU
+# signal/kill-after interface. Probe locally before sending anything to
+# Android, and fall back from timeout to gtimeout when available.
+find_timeout_bin() {
+    local candidate candidate_path
     for candidate in timeout gtimeout; do
         candidate_path="$(command -v "$candidate" 2>/dev/null)" || continue
         if "$candidate_path" --signal=TERM --kill-after=1 1s sh -c ":" >/dev/null 2>&1; then
-            timeout_bin="$candidate_path"
-            break
+            printf '%s\n' "$candidate_path"
+            return 0
         fi
     done
-    if [[ -z "$timeout_bin" ]]; then
+    return 1
+}
+
+record_timeout_status() {
+    local status="$1"
+    if (( status == 124 || status == 137 )); then
+        COMMAND_TIMED_OUT=1
+        return 0
+    fi
+    COMMAND_TIMED_OUT=0
+    return 1
+}
+
+run_device_bounded() {
+    local seconds timeout_bin status command_string
+    DEVICE_COMMAND_TIMED_OUT=0
+    COMMAND_TIMED_OUT=0
+    seconds="$(bounded_timeout_seconds)" || return 125
+    if ! timeout_bin="$(find_timeout_bin)"; then
         err "A compatible GNU timeout is required (coreutils timeout/gtimeout). No device command was sent."
         return 125
     fi
@@ -460,7 +483,28 @@ run_device_bounded() {
             ;;
         *) err "No valid device backend selected."; return 1 ;;
     esac
-    if (( status == 124 || status == 137 )); then DEVICE_COMMAND_TIMED_OUT=1; fi
+    if record_timeout_status "$status"; then
+        DEVICE_COMMAND_TIMED_OUT=1
+    fi
+    return "$status"
+}
+
+# Host-side counterpart for commands such as "adb install", which cannot run
+# through "adb shell".
+run_host_bounded() {
+    local seconds timeout_bin status
+    HOST_COMMAND_TIMED_OUT=0
+    COMMAND_TIMED_OUT=0
+    seconds="$(bounded_timeout_seconds)" || return 125
+    if ! timeout_bin="$(find_timeout_bin)"; then
+        err "A compatible GNU timeout is required (coreutils timeout/gtimeout). No command was sent."
+        return 125
+    fi
+    "$timeout_bin" --signal=TERM --kill-after=5 "${seconds}s" "$@"
+    status=$?
+    if record_timeout_status "$status"; then
+        HOST_COMMAND_TIMED_OUT=1
+    fi
     return "$status"
 }
 
@@ -511,6 +555,16 @@ device_brand() {
     else
         CURRENT_MODEL="Unknown device"
     fi
+}
+
+# Compare the current device identity with the one captured before a batch.
+verify_device_identity() {
+    local model="$1" oem="$2" rom="$3" current_model current_oem current_rom
+    device_brand
+    current_model="$CURRENT_MODEL"
+    current_oem="$(device_oem_family)"
+    current_rom="$(device_rom_info)"
+    [[ "$current_model" == "$model" && "$current_oem" == "$oem" && "$current_rom" == "$rom" ]]
 }
 
 # Normalize the Android manufacturer into a conservative profile family.
@@ -1409,18 +1463,39 @@ uraam_restore() {
     read -r -p "Restore these packages for Android user 0? [y/N]: " confirm
     [[ "$confirm" =~ ^[yY]$ ]] || { warn "Cancelled."; return 0; }
 
+    local initial_device_model oem_family rom_info
+    device_brand
+    initial_device_model="$CURRENT_MODEL"
+    oem_family="$(device_oem_family)"
+    rom_info="$(device_rom_info)"
+    if ! verify_device_identity "$initial_device_model" "$oem_family" "$rom_info"; then
+        warn "Device model, OEM or ROM identity changed before the restore batch; no package was restored."
+        return 1
+    fi
+
     start_log restore "$LOGR_DIR" uraam-restore || return 1
-    local success=0 failed=0 pkg
+    local success=0 failed=0 pkg output output_file
+    output_file="$(mktemp)" || { err "Cannot allocate an output file."; return 1; }
     for pkg in "${PACKAGES[@]}"; do
         printf '%s: ' "$pkg"
-        if run_device pm install-existing --user 0 "$pkg" >/dev/null 2>&1; then
+        if run_device_bounded pm install-existing --user 0 "$pkg" >"$output_file" 2>&1; then
             ok "restored"
             ((success+=1))
         else
-            err "not restored (not present on device, or operation denied)"
+            output="$(cat "$output_file" 2>/dev/null || true)"
+            err "not restored: ${output:-not present on device, or operation denied}"
             ((failed+=1))
+            if (( DEVICE_COMMAND_TIMED_OUT )); then
+                warn "Restore timed out; stopping the batch. Inspect the device before retrying."
+                break
+            fi
+            if ! backend_is_available; then
+                warn "Backend disconnected; stopping the batch."
+                break
+            fi
         fi
     done
+    rm -f -- "$output_file"
     msg "${BLUE}----------------------------------------${NC}"
     msg "Summary: ${GREEN}$success restored${NC}, ${RED}$failed failed${NC}."
     msg "Log: $LOGFILE"
@@ -1431,19 +1506,25 @@ uraam_restore() {
 # APK installation
 # ---------------------------------------------------------------------------
 
+# -g (grant every runtime permission) is opt-in and warned about; the default
+# keeps Android's per-application permission prompts.
+GRANT_ALL_PERMISSIONS=false
 install_one_apk() {
     local apk="$1"
     local remote="/data/local/tmp/uraam-$(date +%s)-$(basename "$apk")"
+    local -a install_args=(-r)
+
+    [[ "$GRANT_ALL_PERMISSIONS" == true ]] && install_args+=(-g)
 
     case "$EXEC_TYPE" in
         ADB)
             local -a cmd=(adb)
             [[ -n "$BACKEND_SERIAL" ]] && cmd+=(-s "$BACKEND_SERIAL")
-            "${cmd[@]}" install -r -g "$apk"
+            run_host_bounded "${cmd[@]}" install "${install_args[@]}" "$apk"
             ;;
         ROOT)
             su -c "cp $(printf '%q' "$apk") $(printf '%q' "$remote")" || return 1
-            run_device pm install -r -g "$remote"
+            run_device_bounded pm install "${install_args[@]}" "$remote"
             local result=$?
             su -c "rm -f $(printf '%q' "$remote")" >/dev/null 2>&1 || true
             return "$result"
@@ -1457,7 +1538,7 @@ install_one_apk() {
             }
             mkdir -p "$shared_dir" || return 1
             cp -- "$apk" "$shared_apk" || return 1
-            rish -c "pm install -r -g $(printf '%q' "$shared_apk")"
+            run_device_bounded pm install "${install_args[@]}" "$shared_apk"
             local result=$?
             rm -f -- "$shared_apk"
             return "$result"
@@ -1466,6 +1547,22 @@ install_one_apk() {
             return 1
             ;;
     esac
+}
+
+request_grant_all_permissions() {
+    local answer
+    if [[ "${URAAM_GRANT_ALL_PERMISSIONS:-0}" == "1" ]]; then
+        warn "URAAM_GRANT_ALL_PERMISSIONS=1: every runtime permission will be granted automatically (-g)."
+        GRANT_ALL_PERMISSIONS=true
+        return 0
+    fi
+    warn "Option -g grants EVERY runtime permission to the installed APK, bypassing Android's prompts."
+    read -r -p "Grant all runtime permissions automatically for this batch? [y/N]: " answer
+    if [[ "$answer" =~ ^[yY]$ ]]; then
+        GRANT_ALL_PERMISSIONS=true
+    else
+        GRANT_ALL_PERMISSIONS=false
+    fi
 }
 
 uraam_installer() {
@@ -1482,21 +1579,43 @@ uraam_installer() {
     shopt -u nullglob
     ((${#apks[@]} > 0)) || { err "No APK files found in $APP_DIR."; pause; return 1; }
 
-    local confirm apk ok_count=0 fail_count=0
+    local confirm apk output output_file ok_count=0 fail_count=0
+    local initial_device_model oem_family rom_info
     printf 'Found %d APK(s).\n' "${#apks[@]}"
     read -r -p "Install all of them? [y/N]: " confirm
     [[ "$confirm" =~ ^[yY]$ ]] || return 0
 
+    request_grant_all_permissions
+
+    device_brand
+    initial_device_model="$CURRENT_MODEL"
+    oem_family="$(device_oem_family)"
+    rom_info="$(device_rom_info)"
+    if ! verify_device_identity "$initial_device_model" "$oem_family" "$rom_info"; then
+        warn "Device model, OEM or ROM identity changed before the installation batch; no APK was installed."
+        pause
+        return 1
+    fi
+
+    output_file="$(mktemp)" || { err "Cannot allocate an output file."; return 1; }
     for apk in "${apks[@]}"; do
         printf 'Installing %s... ' "$(basename "$apk")"
-        if install_one_apk "$apk" >/dev/null 2>&1; then
+        if install_one_apk "$apk" >"$output_file" 2>&1; then
             ok "installed"
             ((ok_count+=1))
         else
+            output="$(cat "$output_file" 2>/dev/null || true)"
             err "installation failed"
+            [[ -n "$output" ]] && printf '      %s\n' "$output"
+            if (( HOST_COMMAND_TIMED_OUT || DEVICE_COMMAND_TIMED_OUT )); then
+                warn "Installation timed out; stopping the batch. Inspect the device before retrying."
+                ((fail_count+=1))
+                break
+            fi
             ((fail_count+=1))
         fi
     done
+    rm -f -- "$output_file"
     msg "Summary: ${GREEN}$ok_count installed${NC}, ${RED}$fail_count failed${NC}."
     pause
 }
