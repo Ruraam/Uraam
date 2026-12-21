@@ -1,5 +1,6 @@
 #!/bin/sh
 set -e
-ln -sf /usr/share/uraam/uraam.sh /usr/bin/uraam
-chmod +x /usr/share/uraam/uraam.sh
+PREFIX="${PREFIX:-/data/data/com.termux/files/usr}"
+ln -sf "$PREFIX/share/uraam/uraam.sh" "$PREFIX/bin/uraam"
+chmod +x "$PREFIX/share/uraam/uraam.sh"
 exit 0

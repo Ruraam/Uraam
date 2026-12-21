@@ -1,4 +1,5 @@
 #!/bin/sh
 set -e
-rm -f /usr/bin/uraam
+PREFIX="${PREFIX:-/data/data/com.termux/files/usr}"
+rm -f "$PREFIX/bin/uraam"
 exit 0

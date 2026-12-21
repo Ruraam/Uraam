@@ -70,6 +70,8 @@ jobs:
           for required in \
             "./usr/share/uraam/uraam.sh" \
             "./usr/share/uraam/uraam-api.sh" \
+            "./usr/share/uraam/Configs/uad/uad_lists.json" \
+            "./usr/share/uraam/Configs/debloat/" \
             "./usr/share/uraam/GUI/main.py" \
             "./usr/share/uraam/GUI/api_protocol.py" \
             "./usr/share/uraam/GUI/bridge_process.py" \
@@ -107,6 +109,8 @@ jobs:
           test "$(dpkg-deb --field "$TERMUX_DEB" Version)" = "$VERSION"
           test "$(dpkg-deb --field "$TERMUX_DEB" Architecture)" = "all"
           dpkg-deb --contents "$TERMUX_DEB" | grep -Fq "/data/data/com.termux/files/usr/share/uraam/uraam.sh"
+          dpkg-deb --contents "$TERMUX_DEB" | grep -Fq "/data/data/com.termux/files/usr/share/uraam/Configs/uad/uad_lists.json"
+          dpkg-deb --contents "$TERMUX_DEB" | grep -Fq "/data/data/com.termux/files/usr/share/uraam/Configs/debloat/"
 
       - name: Upload DEB Assets to Release
         if: github.event_name == 'release'

@@ -10,11 +10,17 @@ while [[ -h "$SOURCE" ]]; do
     SOURCE="$LINK"
 done
 SCRIPT_DIR="$(cd -P -- "$(dirname -- "$SOURCE")" >/dev/null 2>&1 && pwd)"
-if [[ -r /usr/share/uraam/GUI/main.py && -r /usr/share/uraam/uraam-api.sh ]]; then
-    ROOT_DIR="/usr/share/uraam"
-else
-    ROOT_DIR="$SCRIPT_DIR"
+ROOT_DIR=""
+if [[ "$SCRIPT_DIR" == */bin ]]; then
+    CANDIDATE="${SCRIPT_DIR%/bin}/share/uraam"
+    if [[ -r "$CANDIDATE/GUI/main.py" && -r "$CANDIDATE/uraam-api.sh" ]]; then
+        ROOT_DIR="$CANDIDATE"
+    fi
 fi
+if [[ -z "$ROOT_DIR" && -r /usr/share/uraam/GUI/main.py && -r /usr/share/uraam/uraam-api.sh ]]; then
+    ROOT_DIR="/usr/share/uraam"
+fi
+ROOT_DIR="${ROOT_DIR:-$SCRIPT_DIR}"
 
 command -v python3 >/dev/null 2>&1 || {
     printf '%s\n' "uraam-gui: Python 3 is required." >&2

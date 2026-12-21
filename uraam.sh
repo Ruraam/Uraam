@@ -41,9 +41,31 @@ USER_DEBLOAT_DIR="$USER_CONFIG_DIR/debloat"
 CONFIGS_DIR="$USER_DEBLOAT_DIR"
 USER_BACKUPS_DIR="$USER_DATA_DIR/Configs/backup-restore"
 BACKUPS_DIR="$USER_BACKUPS_DIR"
-SYSTEM_DEBLOAT_DIR="${PREFIX:-/usr}/share/uraam/debloat"
-UAD_METADATA_FILE="$SCRIPT_DIR/Configs/uad/uad_lists.json"
-[[ -r "$UAD_METADATA_FILE" ]] || UAD_METADATA_FILE="${PREFIX:-/usr}/share/uraam/Configs/uad/uad_lists.json"
+
+# Shared payload installed beside the executable (UAD-NG catalogue, curated
+# profiles, GUI). A binary in <prefix>/bin uses <prefix>/share/uraam, which
+# matches Debian (/usr), Termux ($PREFIX) and the standalone installer
+# (/usr/local). A portable checkout keeps everything next to the script.
+resolve_share_dir() {
+    local candidate
+    local -a candidates=()
+    if [[ -r "$SCRIPT_DIR/Configs/uad/uad_lists.json" ]]; then
+        printf '%s\n' "$SCRIPT_DIR"
+        return 0
+    fi
+    [[ "$SCRIPT_DIR" == */bin ]] && candidates+=("${SCRIPT_DIR%/bin}/share/uraam")
+    candidates+=("${PREFIX:-/usr}/share/uraam" "/usr/local/share/uraam" "/usr/share/uraam")
+    for candidate in "${candidates[@]}"; do
+        if [[ -r "$candidate/Configs/uad/uad_lists.json" ]]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    printf '%s\n' "${candidates[0]}"
+}
+URAAM_SHARE_DIR="$(resolve_share_dir)"
+SYSTEM_DEBLOAT_DIR="$URAAM_SHARE_DIR/Configs/debloat"
+UAD_METADATA_FILE="$URAAM_SHARE_DIR/Configs/uad/uad_lists.json"
 
 LOGD_DIR="$USER_DATA_DIR/Logs/debloat"
 LOGB_DIR="$USER_DATA_DIR/Logs/backup"
