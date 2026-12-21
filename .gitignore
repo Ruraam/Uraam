@@ -4,3 +4,5 @@ Configs/backup-restore/*
 !Configs/backup-restore/.gitkeep
 Logs/*
 !Logs/.gitkeep
+__pycache__/
+*.pyc
