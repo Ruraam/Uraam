@@ -114,8 +114,10 @@ are compared exactly.
 
 - No real transport, no ADB/Shizuku/root call, no device data: this step uses
   fixtures only, as required.
-- SHIZUKU cannot be selected in this proot (`id -u` is 0, so ROOT wins); its
-  payload shape is covered by Rust unit tests, not the Bash differential.
+- SHIZUKU is now covered differentially too: the Bash oracle is re-executed
+  as `nobody` (setpriv) with a world-readable copy of `uraam.sh`/
+  `uraam-api.sh`, a denying mock `su` and a mock `rish`. This is a uid trick in
+  the proot, not a device. Without it, `id -u` is 0 and ROOT wins.
 - The fixture transport is text; raw non-UTF-8 device bytes are not
   representable. Invalid UTF-8 in the fixture file itself is refused.
 - A final Termux smoke of this API binary could not be re-run: the authorised
