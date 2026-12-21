@@ -13,6 +13,7 @@ Only this harness uses Python. The Rust binary never invokes Python or Bash.
 from __future__ import annotations
 
 import json
+import os
 import random
 import shutil
 import subprocess
@@ -21,7 +22,9 @@ import tempfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[3]
-RUST = REPO / "spike" / "rust-core" / "target" / "release" / "uraam-core"
+RUST = Path(
+    os.environ.get("URAAM_CORE_BIN", REPO / "spike" / "rust-core" / "target" / "release" / "uraam-core")
+)
 PY_VALIDATOR = REPO / "scripts" / "validate-debloat-json.py"
 
 DEFAULT_CATALOGUE = json.dumps(
