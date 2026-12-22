@@ -76,9 +76,10 @@ def main():
 
     # Real device information through the GUI's own bridge.
     info = window._api_call("device-info")
+    expected_version = (ROOT / "uraam.sh").read_text(encoding="utf-8").split('URAAM_VERSION="', 1)[1].split('"', 1)[0]
     check("device-info is connected", info.get("status") == "connected", str(info))
     check("device-info reports the model", info.get("model") == "Samsung SM-S926B (Android 16)", str(info.get("model")))
-    check("device-info reports the real engine version", info.get("version") == "5.3.0", str(info.get("version")))
+    check("device-info reports the real engine version", info.get("version") == expected_version, f"{info.get('version')} != {expected_version}")
 
     # Inventory counted independently.
     inventory = window._api_call("list-packages")

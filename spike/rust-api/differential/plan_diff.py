@@ -25,6 +25,7 @@ import tempfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[3]
+ENGINE_VERSION = (REPO / "uraam.sh").read_text(encoding="utf-8").split('URAAM_VERSION="', 1)[1].split('"', 1)[0]
 PLAN = Path(
     os.environ.get(
         "URAAM_PLAN_BIN", REPO / "spike" / "rust-api" / "target" / "release" / "uraam-plan"
@@ -85,7 +86,7 @@ def run_case(case: Case, workspace: Path):
     write_profile(profile, case.packages)
 
     fixture = {
-        "engine_version": "5.3.0",
+        "engine_version": ENGINE_VERSION,
         "backend": {"type": "ADB", "serial": "TEST-SERIAL", "available": True},
         "adb_devices": "List of devices attached\nTEST-SERIAL\tdevice\n",
         "responses": case.responses,

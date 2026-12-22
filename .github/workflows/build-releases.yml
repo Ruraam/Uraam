@@ -1,6 +1,7 @@
 name: Build and Release DEB Packages
 
 on:
+  workflow_dispatch:
   pull_request:
     paths:
       - ".github/workflows/build-releases.yml"
@@ -17,6 +18,44 @@ on:
     types: [published]
 
 jobs:
+  build-hybrid-engine:
+    name: Build hybrid engine packages (not published)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install package tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes dpkg-dev gcc-aarch64-linux-gnu
+
+      - name: Build the Rust engine payload
+        run: |
+          # Native x86_64 glibc plus aarch64 glibc when its linker exists.
+          # Bionic needs an Android NDK, which this runner does not have.
+          spike/rust-api/packaging/build-engine.sh
+
+      - name: Assemble the hybrid packages
+        run: |
+          VERSION="$(sed -n 's/^URAAM_VERSION="\([^"]*\)".*/\1/p' uraam.sh | head -1)"
+          spike/rust-api/packaging/build-hybrid-deb.sh --version "$VERSION"
+          test "$(dpkg-deb --field spike/rust-api/target/deb/uraam-debian_${VERSION}_all.deb Version)" = "$VERSION"
+          test "$(dpkg-deb --field spike/rust-api/target/deb/uraam-termux_${VERSION}_all.deb Version)" = "$VERSION"
+          dpkg-deb --contents spike/rust-api/target/deb/uraam-debian_${VERSION}_all.deb | grep -q '/usr/lib/uraam/engine/'
+          dpkg-deb --contents spike/rust-api/target/deb/uraam-termux_${VERSION}_all.deb | grep -q '/bin/uraam-engine'
+
+      - name: Upload hybrid packages as workflow artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: uraam-hybrid-packages
+          path: |
+            spike/rust-api/target/deb/*.deb
+            spike/rust-api/target/deb/SHA256SUMS
+          if-no-files-found: error
+
   build-debs:
     runs-on: ubuntu-latest
     permissions:

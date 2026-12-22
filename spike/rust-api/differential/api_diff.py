@@ -29,7 +29,7 @@ RUST = Path(
     )
 )
 BASH_API = Path(os.environ.get("URAAM_BASH_API", REPO / "uraam-api.sh"))
-ENGINE_VERSION = "5.3.0"
+ENGINE_VERSION = (REPO / "uraam.sh").read_text(encoding="utf-8").split('URAAM_VERSION="', 1)[1].split('"', 1)[0]
 SERIAL = "TEST-SERIAL"
 
 BASE_RESPONSES = {

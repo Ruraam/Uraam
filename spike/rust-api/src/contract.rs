@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 /// the fallback, which must still match the production engine.
 pub const ENGINE_VERSION: &str = match option_env!("URAAM_ENGINE_VERSION") {
     Some(version) => version,
-    None => "5.3.0",
+    None => "5.4.0",
 };
 
 /// Usage error, invalid command or invalid package identifier.

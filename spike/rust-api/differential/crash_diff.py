@@ -31,6 +31,7 @@ import time
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[3]
+ENGINE_VERSION = (REPO / "uraam.sh").read_text(encoding="utf-8").split('URAAM_VERSION="', 1)[1].split('"', 1)[0]
 TARGET = REPO / "spike" / "rust-api" / "target" / "release"
 PLAN = TARGET / "uraam-plan"
 BACKUP = TARGET / "uraam-backup"
@@ -70,7 +71,7 @@ def write_fixture(workspace: Path, package_a_active: bool = True) -> Path:
         "stdout": "".join(f"package:{package}\n" for package in active)
     }
     fixture = {
-        "engine_version": "5.3.0",
+        "engine_version": ENGINE_VERSION,
         "backend": {"type": "ADB", "serial": "TEST-SERIAL", "available": True},
         "responses": responses,
     }
