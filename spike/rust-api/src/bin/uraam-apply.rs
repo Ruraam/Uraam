@@ -12,9 +12,9 @@ use std::process::ExitCode;
 use serde_json::Value;
 
 use uraam_api::api::{read_identity, read_package_list};
-use uraam_api::apply::{
-    ApplyError, ApplyPlanView, ApplyRequest, ApplyState, SimulatedApplyTransport, apply,
-};
+#[cfg(feature = "simulation")]
+use uraam_api::apply::SimulatedApplyTransport;
+use uraam_api::apply::{ApplyError, ApplyPlanView, ApplyRequest, ApplyState, apply};
 use uraam_api::backup::Backup;
 use uraam_api::contract::{EXIT_ENGINE, EXIT_USAGE, error_body};
 use uraam_api::limits::Limits;
@@ -25,9 +25,12 @@ use uraam_api::transport::{PackageListMode, Session};
 use uraam_api::transport_adb::AdbApplyTransport;
 
 use uraam_core::catalogue::Catalogue;
+#[cfg(feature = "simulation")]
 use uraam_core::inventory::InstalledPackages;
+#[cfg(feature = "simulation")]
 use uraam_core::package::{PackageGrammar, PackageId};
 
+#[cfg(feature = "simulation")]
 const MAX_SCRIPT_BYTES: u64 = 1024 * 1024;
 const MAX_PLAN_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -217,16 +220,26 @@ fn run(options: &Options) -> Result<Value, Failure> {
             apply(request, refresh, &mut transport).map_err(apply_failure)?
         }
         _ => {
-            let script_path = options
-                .script
-                .as_deref()
-                .ok_or_else(|| Failure::new(EXIT_USAGE, "--script is required with a fixture"))?;
-            let script_value = read_json(Path::new(script_path), MAX_SCRIPT_BYTES)
-                .map_err(|message| Failure::new(EXIT_ENGINE, message))?;
-            let initial_state = initial_state(&script_value).map_err(apply_failure)?;
-            let mut transport = SimulatedApplyTransport::from_json(&script_value, initial_state)
-                .map_err(|message| Failure::new(EXIT_USAGE, message))?;
-            apply(request, refresh, &mut transport).map_err(apply_failure)?
+            #[cfg(not(feature = "simulation"))]
+            {
+                return Err(Failure::new(
+                    EXIT_USAGE,
+                    "the simulated transport is not available in this build",
+                ));
+            }
+            #[cfg(feature = "simulation")]
+            {
+                let script_path = options.script.as_deref().ok_or_else(|| {
+                    Failure::new(EXIT_USAGE, "--script is required with a fixture")
+                })?;
+                let script_value = read_json(Path::new(script_path), MAX_SCRIPT_BYTES)
+                    .map_err(|message| Failure::new(EXIT_ENGINE, message))?;
+                let initial_state = initial_state(&script_value).map_err(apply_failure)?;
+                let mut transport =
+                    SimulatedApplyTransport::from_json(&script_value, initial_state)
+                        .map_err(|message| Failure::new(EXIT_USAGE, message))?;
+                apply(request, refresh, &mut transport).map_err(apply_failure)?
+            }
         }
     };
     if std::env::var("URAAM_API_TIMING").as_deref() == Ok("1")
@@ -247,6 +260,7 @@ fn apply_failure(error: ApplyError) -> Failure {
     Failure::new(error.code(), message)
 }
 
+#[cfg(feature = "simulation")]
 fn initial_state(value: &Value) -> Result<DeviceInventoryState, ApplyError> {
     if let Some(initial) = value.get("initial") {
         return Ok(DeviceInventoryState {
@@ -264,6 +278,7 @@ fn initial_state(value: &Value) -> Result<DeviceInventoryState, ApplyError> {
     })
 }
 
+#[cfg(feature = "simulation")]
 fn parse_inventory_list(
     value: Option<&Value>,
     field: &str,

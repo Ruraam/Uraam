@@ -35,7 +35,7 @@ release, and the GUI is untouched.
 | `CONTRACT.md` | Frozen contract of `uraam-api.sh`, its ambiguities and the additive extension |
 | `src/limits.rs` | Output ceilings and bounded capture semantics |
 | `src/transport.rs` | `Transport` interface, `DeviceCommand` whitelist, backend identity, identity guard |
-| `src/transport_adb.rs` | The real ADB transport: the only process path, bounded |
+| `src/transport_adb.rs` | The real ADB transport: the only process path, bounded; `AdbApplyTransport` for the typed apply |
 | `src/fixture.rs` | Bounded fixture input and its simulated transport |
 | `src/device.rs` | OEM/ROM/model identity, ported from the engine |
 | `src/package_info.rs` | `pm path` and `dumpsys package` parsers |
@@ -44,6 +44,7 @@ release, and the GUI is untouched.
 | `src/bin/uraam-api-rs.rs` | CLI |
 | `differential/api_diff.py` | Bash API oracle vs Rust API, same fixtures |
 | `differential/bench_api.py` | Command latency, median of 31 runs |
+| `differential/crash_diff.py` | SIGKILL/restart/durability/concurrency harness for apply |
 
 ## Transports
 
@@ -71,6 +72,12 @@ The **fixture-backed simulator** (`--fixture FILE`) is parameterized by
 - **truncated output** (partial stdout with a non-zero status);
 - **non-zero exit codes**;
 - **device absent** (`backend: null` or `available: false`).
+
+**Simulation is a Cargo feature** (`simulation`, on by default). In a
+production build (`cargo build --no-default-features`) the fixture option is
+refused and `URAAM_API_FIXTURE` is never read; the scripted apply transport is
+not reachable either. The document says so, the source scan and the
+production-build CI step prove it.
 
 `Session` wraps a transport and guards device identity: two reads of the same
 property must agree. A disagreement is refused with code 5 instead of emitting
@@ -140,9 +147,9 @@ panic=unwind, no strip). Sizes are `llvm-strip-19` on copies.
 
 | Target | Unstripped | Stripped | Status |
 |---|---:|---:|---|
-| aarch64-unknown-linux-gnu (glibc) | 5 089 120 B | **660 224 B** | built, executed |
-| x86_64-unknown-linux-gnu (glibc) | 4 982 776 B | **721 816 B** | built (cross); executed natively in CI |
-| aarch64-linux-android (Bionic, dynamic) | 5 042 640 B | **649 384 B** | built with NDK r28c sysroot + rust-lld; executed in Termux |
+| aarch64-unknown-linux-gnu (glibc) | 5 089 480 B | **660 224 B** | built, executed |
+| x86_64-unknown-linux-gnu (glibc) | 5 089 424 B | **660 224 B** | built and executed natively |
+| aarch64-linux-android (Bionic, dynamic) | 5 067 488 B | **662 456 B** | built with NDK r30 sysroot + rust-lld; Termux re-execution pending (the earlier build was executed) |
 
 `cargo build --locked` was used for all three targets; `Cargo.lock` is
 committed and unchanged by the builds.
@@ -248,16 +255,17 @@ Plan binary sizes:
 
 | Target | Unstripped | Stripped |
 |---|---:|---:|
-| aarch64 glibc | 5 264 792 B | **791 296 B** |
-| x86_64 glibc | 5 113 072 B | **816 024 B** |
-| aarch64 Bionic dynamic | 5 174 072 B | **732 360 B** |
+| aarch64 glibc | 5 263 584 B | **791 296 B** |
+| x86_64 glibc | 5 263 528 B | **791 296 B** |
+| aarch64 Bionic dynamic | 5 186 368 B | **739 504 B** |
 
 Plan timing (median): real ADB 2 564.32 ms total, of which 2 431.93 ms ADB
 transport and 132.39 ms outside transport (process start, discovery, parsing,
 plan), 15 runs; 121.92 ms on the same inventory as a fixture with no transport,
-100 runs. Termux Bionic smoke of the plan binary (732 360 B stripped) matches
-glibc on the normalized plan (SHA-256 identical); the ephemeral transfer was
-removed and its absence verified.
+100 runs. The earlier Bionic plan build was smoked in Termux and matched
+glibc on the normalized plan (SHA-256 identical, ephemeral transfer removed
+and its absence verified); the current Bionic build has not been re-executed
+because the device is offline.
 
 ## Backup and restore (step 6)
 
@@ -323,31 +331,34 @@ the device.
 
 | Target | Unstripped | Stripped |
 |---|---:|---:|
-| aarch64 glibc | 5 353 992 B | **856 832 B** |
-| x86_64 glibc | 5 207 688 B | **893 848 B** |
-| aarch64 Bionic dynamic | 5 268 272 B | **799 200 B** |
+| aarch64 glibc | 5 354 784 B | **856 832 B** |
+| x86_64 glibc | 5 354 720 B | **856 832 B** |
+| aarch64 Bionic dynamic | 5 276 960 B | **804 200 B** |
 
 Timing (median): backup creation on the real device 1 666.12 ms total,
 1 623.38 ms ADB transport, 42.74 ms outside; restore dry-run 1 570.44 ms total,
 1 537.28 ms transport, 33.16 ms outside (11 runs each). Fixture dry-run:
-16.17 ms (50 runs, no transport). Termux Bionic smoke of `uraam-backup`
-(799 200 B stripped) matches glibc on the normalized create and plan outputs
-(SHA-256 identical); the ephemeral transfer was removed and its absence
-verified.
+16.17 ms (50 runs, no transport). The earlier Bionic `uraam-backup` build was
+smoked in Termux and matched glibc on the normalized create and plan outputs
+(SHA-256 identical, ephemeral transfer removed and its absence verified); the
+current Bionic build has not been re-executed because the device is offline.
 
-## Apply simulation (step 7)
+## Apply engine (step 7)
 
-`uraam-apply` simulates an apply over a saved plan and backup. No device is
-mutated.
+`uraam-apply` runs an apply over a saved plan and backup. With a fixture the
+transport is scripted and no device is touched; with `--adb` the transport is
+`AdbApplyTransport` and executes only the revalidated typed operation (used for
+the framed real test below, with Rom's Go).
 
 **DeviceCommand widening.** Exactly one mutating variant was added:
 `DeviceCommand::Apply(RevalidatedOperation)`. `RevalidatedOperation` has
 private fields and is only created by the apply engine after revalidation
 under the lock; a `compile_fail` doctest proves it cannot be built by hand.
-`DeviceCommand::as_read()` returns `None` for it, and the real ADB transport
-only ever handles the read side (it has no `ApplyTransport` implementation).
-The closed read enum is unchanged. There is no `Shell(String)` and no second
-mutating variant.
+`DeviceCommand::as_read()` returns `None` for it. `AdbApplyTransport` is the
+only real `ApplyTransport`: it runs the same fixed `adb` program through the
+bounded runner and accepts nothing but a `RevalidatedOperation`. The closed
+read enum is unchanged. There is no `Shell(String)` and no second mutating
+variant.
 
 **Chain.** Exclusive advisory lock (`File::try_lock`) → device state is
 refreshed *after* the lock → plan snapshot and backup are revalidated against
@@ -391,19 +402,20 @@ garbage confirmation.
 
 `uraam-apply` sizes:
 
-| Target | Unstripped | Stripped |
-|---|---:|---:|
-| aarch64 glibc | 5 439 856 B | **922 368 B** |
-| x86_64 glibc | 5 304 856 B | **975 768 B** |
-| aarch64 Bionic dynamic | 5 358 368 B | **865 280 B** |
+| Target | Unstripped | Stripped | Status |
+|---|---:|---:|---|
+| aarch64 glibc | 5 443 544 B | **922 368 B** | built, executed |
+| x86_64 glibc | 5 443 448 B | **922 368 B** | built and executed natively |
+| aarch64 Bionic dynamic | 5 385 144 B | **888 328 B** | built with NDK r30 sysroot + rust-lld; Termux re-execution pending (the earlier build was executed) |
 
 Timing (median): fixture-driven hardened chain 61.02 ms (50 runs, no
 transport). The real-device split measured in step 7 (2 645.52 ms total,
 2 408.77 ms ADB transport) predates this journal hardening and the device was
 disconnected for a re-run, so no new device timing is claimed. Termux Bionic
-smoke of the step-7 `uraam-apply` matched glibc; the hardened binary was not
-re-smoked in Termux because this preparation step forbids device mutation and
-the device is offline.
+smoke of the step-7 `uraam-apply` matched glibc; the hardened binary was later
+smoked read-only in Termux with identical glibc output (see the real apply
+record). The current build has not been re-smoked: the device is offline, so
+the Bionic rows above are sizes only.
 
 ### Audit points from step 6
 
@@ -429,7 +441,7 @@ the device is offline.
 | Digit-leading segment grammar difference | Reserved | Separate PR after Rom's decision |
 | `Safe-TCL-AndroidTV.json` empty apps | Reserved | Separate profile PR after Rom's decision |
 
-### Framed real test (prepared, not executed)
+### Framed real test protocol
 
 A dedicated signed APK is committed under `test-apk/`
 (`com.uraam.test.restorable`, versionCode 1, versionName 1.0, 8 470 B,
@@ -449,8 +461,8 @@ SHA-256 `1fef735e…`). Protocol, to run only after Rom's explicit Go:
 5. Keep every existing protection: revalidation under the lock, verified prior
    backup, exact confirmation, journal before mutation, post-operation check.
 
-The ADB transport currently refuses the apply variant, so step 3 also needs
-the separately approved widening of that transport to the mutating command.
+Step 3 needs the separately approved widening of the ADB transport to the
+typed mutating command (done for the first real run below).
 
 ### First framed real apply (2026-12-22)
 
@@ -472,6 +484,53 @@ A defect was found by this run: the report claimed `simulated: true` and
 (`ApplyTransport::is_simulated`, regression test) after the run; the run's raw
 report still carries the wrong flags, while the journal and the device state
 are the authoritative record.
+
+### Hardening complements (2026-12-22)
+
+Two complements requested after the first real apply. No device mutation was
+needed or made.
+
+**Resilience and recovery** (`differential/crash_diff.py`, all cases pass).
+The simulated transport can sleep before a state read (`state_delay_ms`) or
+before an apply answer (`delays`), which opens deterministic kill windows:
+
+| Interruption | Persisted state | Restart |
+|---|---|---|
+| SIGKILL before `started` | no journal | proceeds |
+| SIGKILL during the mutation | `started`, with identity hash, plan hash, backup ref, before state | blocked |
+| SIGKILL after success, before `cleared` | `started` | blocked |
+| timeout / disconnection response | `uncertain` | blocked |
+| unreadable journal location | refused before any mutation | — |
+| disk full (`RLIMIT_FSIZE`, `SIGXFSZ` ignored) | `started` write fails: no journal; `cleared` write fails: `started` survives | proceeds / blocked |
+| second instance | exclusive lock refuses it | — |
+
+After each kill the journal on disk is complete, parseable JSON: the atomic
+write (temporary file, fsync, rename, directory fsync) survives a process kill.
+A real power loss cannot be simulated in a container; the durability argument
+is the fsync order plus this kill evidence.
+
+A pending journal blocks a new apply until `--reconcile <package>`: the
+package name must match, the journal identity must match the device, and the
+observed package state is recorded in the cleared event. History is preserved
+(the original `started` event stays). Reconcile needs a plan and backup that
+are fresh against the *current* state, so after a crash that changed the
+device the operator must regenerate them: this is fail-closed but worth
+knowing.
+
+**Apply vs restore / two instances.** Two applies are excluded by the lock,
+and any participant that takes the same lock (a restore that follows the
+protocol) is excluded too. Finding: today's Bash `uraam_restore()` takes no
+apply lock and does not inspect a pending apply journal, so a restore can
+interleave with an apply. A real restore must acquire `Logs/debloat/apply.lock`
+and refuse while the journal is `started`/`uncertain`; the Rust restore
+executor is still simulated and mutates nothing.
+
+**Catalogue isolation.** A catalogue is only ever loaded from an explicit
+`--catalogue PATH` (plus `--manifest`): no environment variable, no default
+path, no hidden option. Source-scan tests assert that the only catalogue-like
+option literal is `--catalogue`, that no `env::var` names a catalogue, and that
+no catalogue path is compiled in. The test catalogue used by the
+differentials is a temporary path passed explicitly.
 
 ## Known limits
 
@@ -514,14 +573,14 @@ are the authoritative record.
   and the serial is never logged or reported.
 - `created_at` is UTC while Bash uses local time; `version` says 5.3.0 while
   Bash still writes 4.4.6. Both are metadata that Bash does not parse.
-- Real apply is not implemented: the ADB transport refuses the apply variant
-  and only the scripted transport answers it. Effective apply needs a
-  separate Go.
+- Real apply is implemented for ADB only (Shizuku and root have no real apply
+  transport); one framed real operation was executed with Rom's Go, and any
+  further real mutation needs a new Go.
 - Post-operation verification reads the active inventory only; it cannot
   detect a package that is active again under another user or a partially
   changed system state.
-- The journal recovery path is exercised in Rust tests, not against a real
-  interrupted device operation.
+- The journal recovery path is exercised in Rust tests and in the crash
+  harness, not against a real interrupted device operation.
 - CI: `.github/workflows/rust-api-spike.yml` runs the glibc tests and the
   fixture differentials on ubuntu-latest; the real-device differentials and
   the SHIZUKU scenarios run locally.

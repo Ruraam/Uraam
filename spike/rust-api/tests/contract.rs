@@ -905,6 +905,140 @@ fn dependencies_stay_minimal_and_audited() {
     }
 }
 
+#[test]
+fn the_catalogue_is_selected_only_by_an_explicit_path() {
+    let source_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut checked = 0;
+    for file in rust_files(&source_dir) {
+        let text = fs::read_to_string(&file).expect("read source");
+        let production = text.split("#[cfg(test)]").next().unwrap_or(&text);
+        for (number, line) in production.lines().enumerate() {
+            let lower = line.to_ascii_lowercase();
+            // No environment variable may name a catalogue.
+            if lower.contains("env::var") {
+                assert!(
+                    !lower.contains("catalog"),
+                    "{}:{}: an environment variable selects a catalogue: {line}",
+                    file.display(),
+                    number + 1
+                );
+            }
+            // Every option-like literal mentioning a catalogue must be the
+            // single explicit `--catalogue` argument: no hidden or test-only
+            // variant (`--test-catalogue`, `--catalogue-test`, ...).
+            for literal in option_literals(line) {
+                let token = literal.trim_matches('"');
+                let name = token
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or(token)
+                    .split('=')
+                    .next()
+                    .unwrap_or(token);
+                if name.to_ascii_lowercase().contains("catalog") {
+                    assert_eq!(
+                        name,
+                        "--catalogue",
+                        "{}:{}: unexpected catalogue option",
+                        file.display(),
+                        number + 1
+                    );
+                }
+            }
+            // No implicit catalogue location may be compiled in.
+            for implicit in ["uad_lists", "configs/uad", "catalogue_path_default"] {
+                assert!(
+                    !lower.contains(implicit),
+                    "{}:{}: implicit catalogue source {implicit:?}: {line}",
+                    file.display(),
+                    number + 1
+                );
+            }
+        }
+        checked += 1;
+    }
+    assert!(checked >= 5, "expected to scan the whole crate");
+}
+
+#[test]
+fn simulation_mechanisms_are_gated_to_the_simulation_feature() {
+    let source_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut sessions = 0;
+    for file in rust_files(&source_dir) {
+        let text = fs::read_to_string(&file).expect("read source");
+        let production = text.split("#[cfg(test)]").next().unwrap_or(&text);
+        if production.contains("std::env::var(\"URAAM_API_FIXTURE\")") {
+            sessions += 1;
+            assert_eq!(
+                file.file_name().and_then(|name| name.to_str()),
+                Some("session.rs"),
+                "the fixture environment variable must have a single home"
+            );
+            let lines: Vec<&str> = production.lines().collect();
+            let read = lines
+                .iter()
+                .position(|line| line.contains("std::env::var(\"URAAM_API_FIXTURE\")"))
+                .expect("located");
+            let function = lines[..=read]
+                .iter()
+                .rposition(|line| line.trim_start().starts_with("fn "))
+                .expect("inside a function");
+            assert!(lines[function].contains("fn select_fixture"));
+            let attributes = &lines[function.saturating_sub(5)..function];
+            assert!(
+                attributes
+                    .iter()
+                    .any(|line| line.trim() == "#[cfg(feature = \"simulation\")]"),
+                "the fixture environment read is not gated to simulation"
+            );
+            assert!(
+                !attributes
+                    .iter()
+                    .any(|line| line.trim() == "#[cfg(not(feature = \"simulation\"))]"),
+                "the fixture environment read is in the production branch"
+            );
+        }
+    }
+    assert_eq!(sessions, 1, "expected exactly one gated fixture read");
+}
+
+#[cfg(not(feature = "simulation"))]
+#[test]
+fn a_production_build_has_no_fixture_source() {
+    use uraam_api::session::{ActiveTransport, SessionError};
+
+    // SAFETY: this test binary is single-threaded around the variable and it
+    // restores the previous value.
+    let previous = std::env::var_os("URAAM_API_FIXTURE");
+    unsafe { std::env::set_var("URAAM_API_FIXTURE", "fixture-that-must-not-be-read.json") };
+    let active = ActiveTransport::open(None, false).expect("open");
+    assert!(!matches!(active, ActiveTransport::Fixture(_)));
+    assert!(matches!(
+        ActiveTransport::open(Some("fixture.json".to_owned()), false),
+        Err(SessionError::SimulationDisabled)
+    ));
+    match previous {
+        Some(value) => unsafe { std::env::set_var("URAAM_API_FIXTURE", value) },
+        None => unsafe { std::env::remove_var("URAAM_API_FIXTURE") },
+    }
+}
+
+fn option_literals(line: &str) -> Vec<&str> {
+    let mut literals = Vec::new();
+    let mut rest = line;
+    while let Some(start) = rest.find("\"--") {
+        let tail = &rest[start..];
+        match tail[1..].find('"') {
+            Some(end) => {
+                literals.push(&tail[..end + 2]);
+                rest = &tail[end + 2..];
+            }
+            None => break,
+        }
+    }
+    literals
+}
+
 fn rust_files(dir: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
     let mut stack = vec![dir.to_path_buf()];

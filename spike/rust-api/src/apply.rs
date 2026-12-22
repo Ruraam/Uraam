@@ -14,12 +14,13 @@
 //! journal blocks a new apply until an explicit reconciliation that checks the
 //! device identity and the package state.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
@@ -210,13 +211,13 @@ pub struct ApplyReport {
 }
 
 impl ApplyReport {
-    fn cancelled_report(simulated: bool) -> Self {
+    fn cancelled_report(simulated: bool, journal_final: JournalState) -> Self {
         Self {
             cancelled: true,
             simulated,
             confirmation: "cancelled".to_owned(),
             entries: Vec::new(),
-            journal_final: JournalState::Absent,
+            journal_final,
             journal_error: None,
         }
     }
@@ -458,7 +459,18 @@ where
 
     let expected_confirmation = format!("APPLY {}", revalidated.len());
     if request.confirmation != expected_confirmation {
-        return Ok(ApplyReport::cancelled_report(transport.is_simulated()));
+        // A cancel after a reconcile must not claim the journal is absent.
+        let journal_final =
+            journal
+                .inspect()
+                .map(|snapshot| snapshot.state)
+                .unwrap_or(JournalState::Uncertain {
+                    package: "unknown".to_owned(),
+                });
+        return Ok(ApplyReport::cancelled_report(
+            transport.is_simulated(),
+            journal_final,
+        ));
     }
 
     journal.archive_if_large()?;
@@ -1159,6 +1171,8 @@ pub struct SimulatedApplyTransport {
     keep_active: BTreeSet<String>,
     state_failure_after: RefCell<Option<usize>>,
     calls: RefCell<usize>,
+    state_delay: Cell<Duration>,
+    response_delays: RefCell<BTreeMap<String, Duration>>,
 }
 
 impl SimulatedApplyTransport {
@@ -1169,6 +1183,8 @@ impl SimulatedApplyTransport {
             keep_active: BTreeSet::new(),
             state_failure_after: RefCell::new(None),
             calls: RefCell::new(0),
+            state_delay: Cell::new(Duration::ZERO),
+            response_delays: RefCell::new(BTreeMap::new()),
         }
     }
 
@@ -1216,6 +1232,32 @@ impl SimulatedApplyTransport {
                     .responses
                     .borrow_mut()
                     .insert(package.clone(), queue);
+            }
+        }
+        if let Some(delay) = object.get("state_delay_ms") {
+            let millis = delay
+                .as_u64()
+                .ok_or_else(|| "'state_delay_ms' must be an integer".to_owned())?;
+            if millis > 60_000 {
+                return Err("'state_delay_ms' is capped at 60000".to_owned());
+            }
+            transport.state_delay.set(Duration::from_millis(millis));
+        }
+        if let Some(delays) = object.get("delays") {
+            let delays = delays
+                .as_object()
+                .ok_or_else(|| "'delays' must be an object".to_owned())?;
+            for (package, delay) in delays {
+                let millis = delay
+                    .as_u64()
+                    .ok_or_else(|| "delay values must be integers".to_owned())?;
+                if millis > 60_000 {
+                    return Err("delays are capped at 60000".to_owned());
+                }
+                transport
+                    .response_delays
+                    .borrow_mut()
+                    .insert(package.clone(), Duration::from_millis(millis));
             }
         }
         if let Some(keep) = object.get("keep_active") {
@@ -1270,6 +1312,11 @@ impl ApplyTransport for SimulatedApplyTransport {
 
     fn apply(&self, operation: &RevalidatedOperation) -> ApplyResponse {
         let package = operation.package().as_str().to_owned();
+        if let Some(delay) = self.response_delays.borrow().get(&package).copied()
+            && !delay.is_zero()
+        {
+            std::thread::sleep(delay);
+        }
         let response = match self.responses.borrow_mut().get_mut(&package) {
             Some(queue) if queue.len() > 1 => queue.pop_front().expect("checked"),
             Some(queue) => queue.front().cloned().unwrap_or(ApplyResponse::Failure {
@@ -1300,6 +1347,10 @@ impl ApplyTransport for SimulatedApplyTransport {
     }
 
     fn state(&self) -> Result<DeviceInventoryState, TransportError> {
+        let delay = self.state_delay.get();
+        if !delay.is_zero() {
+            std::thread::sleep(delay);
+        }
         let mut calls = self.calls.borrow_mut();
         *calls += 1;
         if let Some(after) = *self.state_failure_after.borrow()
@@ -1682,6 +1733,25 @@ mod tests {
                 JournalState::Absent
             );
         }
+    }
+
+    #[test]
+    fn a_cancel_after_reconcile_reports_the_cleared_journal() {
+        let (dir, view, saved, catalogue, inventory) = normal_setup();
+        let lock = dir.path().join("apply.lock");
+        let journal_path = dir.path().join("journal.json");
+        Journal::new(journal_path.clone())
+            .append_started(&record())
+            .unwrap();
+        let mut transport = scripted();
+        let mut request = request(&view, &saved, &catalogue, &lock, &journal_path, "nope");
+        request.reconcile = Some("com.example.a");
+        let report = apply(request, || Ok(state(inventory.clone())), &mut transport).unwrap();
+        assert!(report.cancelled());
+        assert_eq!(report.journal_final(), &JournalState::Cleared);
+        let snapshot = Journal::new(journal_path).inspect().unwrap();
+        assert_eq!(snapshot.events, 2);
+        assert!(snapshot.record.unwrap().reconciled);
     }
 
     #[test]

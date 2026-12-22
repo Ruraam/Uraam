@@ -9,6 +9,13 @@ description = "URAAM spike: read-only JSON API over the typed policy core"
 name = "uraam_api"
 path = "src/lib.rs"
 
+[features]
+# Simulation is a development and test surface: fixtures and scripted
+# transports. A production build uses --no-default-features, where no
+# fixture can be selected, by option or by environment variable.
+default = ["simulation"]
+simulation = []
+
 [[bin]]
 name = "uraam-api-rs"
 path = "src/bin/uraam-api-rs.rs"

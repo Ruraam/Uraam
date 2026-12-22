@@ -19,14 +19,11 @@ pub enum ActiveTransport {
 impl ActiveTransport {
     /// Precedence: explicit fixture, explicit ADB, environment fixture,
     /// otherwise real ADB. Matches the documented CLI behaviour.
+    ///
+    /// Only a build with the `simulation` feature can select a fixture; a
+    /// production build refuses one and never reads `URAAM_API_FIXTURE`.
     pub fn open(fixture: Option<String>, adb: bool) -> Result<Self, SessionError> {
-        let fixture = match fixture {
-            Some(path) => Some(path),
-            None if adb => None,
-            None => std::env::var("URAAM_API_FIXTURE")
-                .ok()
-                .filter(|path| !path.is_empty()),
-        };
+        let fixture = select_fixture(fixture, adb)?;
         if let Some(path) = fixture {
             return Fixture::load(Path::new(&path))
                 .map(Self::Fixture)
@@ -57,9 +54,31 @@ impl ActiveTransport {
     }
 }
 
+#[cfg(feature = "simulation")]
+fn select_fixture(fixture: Option<String>, adb: bool) -> Result<Option<String>, SessionError> {
+    Ok(match fixture {
+        Some(path) => Some(path),
+        None if adb => None,
+        None => std::env::var("URAAM_API_FIXTURE")
+            .ok()
+            .filter(|path| !path.is_empty()),
+    })
+}
+
+/// Production builds have no fixture source at all: the option is refused and
+/// no environment variable is consulted.
+#[cfg(not(feature = "simulation"))]
+fn select_fixture(fixture: Option<String>, _adb: bool) -> Result<Option<String>, SessionError> {
+    if fixture.is_some() {
+        return Err(SessionError::SimulationDisabled);
+    }
+    Ok(None)
+}
+
 #[derive(Debug)]
 pub enum SessionError {
     Fixture { path: String, error: FixtureError },
+    SimulationDisabled,
 }
 
 impl std::fmt::Display for SessionError {
@@ -67,6 +86,9 @@ impl std::fmt::Display for SessionError {
         match self {
             SessionError::Fixture { path, error } => {
                 write!(f, "URAAM API fixture unavailable ({path}): {error}")
+            }
+            SessionError::SimulationDisabled => {
+                f.write_str("URAAM API simulation is not available in this build")
             }
         }
     }
