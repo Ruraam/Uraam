@@ -95,4 +95,10 @@ build is not a new hardware proof of mutation.
 - The real restore transport exists but has not been executed.
 - x86_64 Bionic is not built.
 - The GUI device protocol above has not been run.
-- `conditional` product policy is Rom's decision.
+- Product policy for the verdicts (decided):
+  The product policy is decided and applied by both engines:
+`guaranteed` keeps the ordinary confirmation (no promise of data recovery),
+`conditional` is refused by default and only accepted after a named warning
+with the reinforced `APPLY N CONDITIONAL` confirmation, `unavailable` is
+always refused. UAD protections are independent of the verdict and take
+priority.

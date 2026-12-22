@@ -39,7 +39,12 @@ Bash remains the default engine; the Rust engine is explicit opt-in.
 - The backup carries the catalogue revision, not its hash.
 - `guaranteed` means APK code persistence, not restore success or data
   recovery.
-- The `conditional` product policy is Rom's decision.
+- Product policy (decided): The product policy is decided and applied by both engines:
+`guaranteed` keeps the ordinary confirmation (no promise of data recovery),
+`conditional` is refused by default and only accepted after a named warning
+with the reinforced `APPLY N CONDITIONAL` confirmation, `unavailable` is
+always refused. UAD protections are independent of the verdict and take
+priority.
 - Application data is not backed up.
 
 ## Recovery procedures

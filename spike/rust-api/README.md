@@ -712,7 +712,7 @@ For Rom's decision, all of:
    regression, then a separate decision for GUI mutations.
 4. Packaging shipped for both libcs with verified integrity and ENGINE_VERSION
    injected.
-5. The `conditional` product policy decided, and the Bash/Rust journal format
+5. The `conditional` product policy (decided) and the Bash/Rust journal format
    unified or an explicit cross-engine reconciliation documented.
 6. One release cycle with the Rust engine opt-in and no security incident.
 
@@ -783,9 +783,12 @@ For Rom's decision, all of:
   apply binaries, not plan/backup.
 - Application data is not backed up: only package state is restored, and no
   data-recovery promise is made.
-- The product policy for the `conditional` verdict (proceed with the warning
-  or refuse) is Rom's to decide; today the plan shows it and the apply
-  proceeds unless the verdict is `unavailable`.
+- Product policy for the verdicts (decided and applied by both engines):
+  `guaranteed` keeps the ordinary confirmation (no promise of data
+  recovery), `conditional` is refused by default and only accepted after a
+  named warning with the reinforced `APPLY N CONDITIONAL` confirmation,
+  `unavailable` is always refused. UAD protections are independent of the
+  verdict and take priority.
 - `install-existing` restores a package only while its APK code survives the
   uninstall. On the S24+, a per-user uninstall of the last user deleted a data
   app's APK while its package record stayed in `-u`; the restore then failed
