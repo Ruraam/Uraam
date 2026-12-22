@@ -315,6 +315,14 @@ backend_is_available() {
     return 0
 }
 run_device() {
+    # Reversibility reads are answered, not counted as mutations.
+    case "$*" in
+        'pm path --user 0 '*)
+            printf 'package:/system/app/Example/Example.apk\n'
+            return 0
+            ;;
+        'test -e '*) return 0 ;;
+    esac
     DEVICE_MUTATIONS+=("$*")
     if (( SIMULATE_DISCONNECT_ON_MUTATION )) &&
         (( ${#DEVICE_MUTATIONS[@]} == 1 )); then

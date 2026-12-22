@@ -1239,7 +1239,8 @@ uraam_debloat() {
             err "Cannot read the APK code path: $pkg"
             continue
         fi
-        code_path="$(printf '%s\n' "$raw_path" | sed -n 's/^package://p' | head -1)"
+        code_path="$(printf '%s\n' "$raw_path" | sed -n 's/^package://p')"
+        code_path="${code_path%%$'\n'*}"
         if [[ -z "$code_path" ]]; then
             ((unavailable_count+=1))
             err "No APK code path for $pkg: restore would be unavailable."
@@ -1359,7 +1360,8 @@ uraam_debloat() {
     # before the confirmation must still hold.
     for pkg in "${SELECTED_PACKAGES[@]}"; do
         raw_path="$(run_device_bounded pm path --user 0 "$pkg" 2>/dev/null)" || raw_path=""
-        code_path="$(printf '%s\n' "$raw_path" | sed -n 's/^package://p' | head -1)"
+        code_path="$(printf '%s\n' "$raw_path" | sed -n 's/^package://p')"
+        code_path="${code_path%%$'\n'*}"
         if [[ -z "$code_path" ]] || ! valid_device_path "$code_path" ||
             ! run_device_bounded test -e "$code_path" >/dev/null 2>&1; then
             release_apply_lock
@@ -1595,7 +1597,8 @@ uraam_restore() {
             ((failed+=1))
             continue
         fi
-        code_path="$(sed -n 's/^[[:space:]]*codePath=//p' "$output_file" | head -1)"
+        code_path="$(sed -n 's/^[[:space:]]*codePath=//p' "$output_file")"
+        code_path="${code_path%%$'\n'*}"
         if [[ -z "$code_path" ]]; then
             err "not restored: APK_MISSING (no code path recorded)"
             ((failed+=1))
