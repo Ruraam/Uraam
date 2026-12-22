@@ -1,8 +1,11 @@
 # Real full-cycle test protocol (Rust apply → Rust restore), system package
 
-Status: **filled, waiting for Rom's validation and Go**. Bash stays the
-production reference, step 8 stays suspended, and nothing here runs without
-Rom's explicit confirmation.
+Status: **prepared for the last real cycle on the final candidate, submitted
+for Rom's explicit agreement; not executed**. The candidate is the head of
+`spike/rust-apply` after the qualification commit (reported in the delivery
+report; engine code unchanged since the last full differential replay). Bash
+stays the production reference, and nothing here runs without Rom's explicit
+confirmation.
 
 Previous attempt: the dedicated data APK could not be restored because a
 per-user uninstall deleted its code. That failure is kept as is
