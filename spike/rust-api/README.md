@@ -718,6 +718,9 @@ differentials is a temporary path passed explicitly.
   apply binaries, not plan/backup.
 - Application data is not backed up: only package state is restored, and no
   data-recovery promise is made.
+- The product policy for the `conditional` verdict (proceed with the warning
+  or refuse) is Rom's to decide; today the plan shows it and the apply
+  proceeds unless the verdict is `unavailable`.
 - `install-existing` restores a package only while its APK code survives the
   uninstall. On the S24+, a per-user uninstall of the last user deleted a data
   app's APK while its package record stayed in `-u`; the restore then failed

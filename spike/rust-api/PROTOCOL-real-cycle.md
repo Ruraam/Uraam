@@ -19,7 +19,7 @@ where the code provably survives.
   versionName 11.0.25, versionCode 1102500000.
 - Rom may name another package; every field below is then re-verified.
 
-## Why this is reversible (proved before any mutation)
+## Why the APK code persists (proved before any mutation)
 
 | Property | Command | Expected | Filled |
 |---|---|---|---|
@@ -31,8 +31,10 @@ where the code provably survives.
 | Version | `dumpsys package <pkg>` | versionName `________` | `________` |
 | Engine verdict | `uraam-plan ... --adb` operation `reversibility` | `guaranteed` | `________` |
 
-A guaranteed verdict means the APK is on a read-only partition: a per-user
-uninstall cannot delete it, so `install-existing` can restore it.
+A `guaranteed` verdict means the APK is on a read-only partition: a per-user
+uninstall cannot delete it, so the restore has its code. It guarantees **APK
+code persistence only**: it does not guarantee that `install-existing`
+succeeds, and it promises nothing about application data.
 
 ## Preconditions
 

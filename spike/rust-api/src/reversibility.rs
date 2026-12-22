@@ -5,7 +5,9 @@
 //! the last user). The verdict names what is actually known:
 //!
 //! - [`Reversibility::Guaranteed`]: the code exists on a read-only partition,
-//!   so `install-existing` can always restore it;
+//!   so it persists across a per-user uninstall. This names **APK code
+//!   persistence only**: it is not an absolute guarantee that the restore
+//!   succeeds, and it says nothing about application data;
 //! - [`Reversibility::Conditional`]: the code exists on a writable partition,
 //!   so the uninstall may delete it;
 //! - [`Reversibility::Unavailable`]: no code path, a path that does not exist,
@@ -51,7 +53,8 @@ const READ_ONLY_ROOTS: &[&str] = &[
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Reversibility {
-    /// Restoration guaranteed: the code is on a read-only partition.
+    /// APK code persistence guaranteed: the code is on a read-only
+    /// partition. Not a guarantee of restore success or data recovery.
     Guaranteed,
     /// Restoration conditional: the code exists on a writable partition.
     Conditional { reason: String },
