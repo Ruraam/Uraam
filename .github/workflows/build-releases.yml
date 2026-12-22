@@ -29,7 +29,7 @@ jobs:
       - name: Install package validation tools
         run: |
           sudo apt-get update
-          sudo apt-get install --yes dpkg-dev desktop-file-utils
+          sudo apt-get install --yes dpkg-dev desktop-file-utils gcc-aarch64-linux-gnu
 
       - name: Extract version tag
         id: get_version
