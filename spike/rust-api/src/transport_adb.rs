@@ -45,6 +45,7 @@ impl AdbTransport {
     /// `ANDROID_SERIAL` selects a serial when set; a serial that is not in the
     /// device list is not guessed.
     pub fn discover(limits: Limits) -> Result<Option<Self>, TransportError> {
+        let started = Instant::now();
         let timeout = device_timeout();
         let devices = run_bounded(&["devices".to_owned()], timeout, ADB_DISCOVERY_BYTES)?;
         if devices.status != 0 {
@@ -87,7 +88,7 @@ impl AdbTransport {
             serial,
             limits,
             timeout,
-            transport_time: Cell::new(Duration::ZERO),
+            transport_time: Cell::new(started.elapsed()),
         }))
     }
 

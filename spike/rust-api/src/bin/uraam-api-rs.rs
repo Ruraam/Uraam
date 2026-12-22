@@ -7,17 +7,14 @@
 
 #![forbid(unsafe_code)]
 
-use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
 use uraam_api::api::{ApiOutput, execute, preflight};
 use uraam_api::cli::parse;
-use uraam_api::contract::{ENGINE_VERSION, EXIT_ENGINE, EXIT_USAGE, error_body};
-use uraam_api::fixture::Fixture;
+use uraam_api::contract::{EXIT_ENGINE, EXIT_USAGE, error_body};
 use uraam_api::limits::Limits;
-use uraam_api::transport::UnavailableTransport;
-use uraam_api::transport_adb::AdbTransport;
+use uraam_api::session::ActiveTransport;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -36,42 +33,15 @@ fn main() -> ExitCode {
     }
 
     let limits = Limits::from_env();
-    let environment_fixture = || {
-        std::env::var("URAAM_API_FIXTURE")
-            .ok()
-            .filter(|path| !path.is_empty())
-    };
-    let fixture_path = match &invocation.fixture {
-        Some(path) => Some(path.clone()),
-        None if invocation.adb => None,
-        None => environment_fixture(),
-    };
-
-    if let Some(path) = fixture_path {
-        let fixture = match Fixture::load(&PathBuf::from(&path)) {
-            Ok(fixture) => fixture,
-            Err(error) => {
-                print_json(&error_body(&format!(
-                    "URAAM API fixture unavailable ({path}): {error}"
-                )));
-                return ExitCode::from(EXIT_ENGINE as u8);
-            }
-        };
-        return finish(execute(command, &fixture, &limits), None);
-    }
-
-    match AdbTransport::discover(limits) {
-        Ok(Some(adb)) => {
-            let output = execute(command, &adb, &limits);
-            finish(output, Some(adb.transport_time()))
+    let active = match ActiveTransport::open(invocation.fixture.clone(), invocation.adb) {
+        Ok(active) => active,
+        Err(error) => {
+            print_json(&error_body(&error.to_string()));
+            return ExitCode::from(EXIT_ENGINE as u8);
         }
-        Ok(None) | Err(_) => {
-            let unavailable = UnavailableTransport {
-                engine_version: ENGINE_VERSION.to_owned(),
-            };
-            finish(execute(command, &unavailable, &limits), None)
-        }
-    }
+    };
+    let output = execute(command, active.transport(), &limits);
+    finish(output, active.transport_time())
 }
 
 fn finish(output: ApiOutput, transport_time: Option<Duration>) -> ExitCode {
