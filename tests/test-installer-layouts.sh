@@ -208,9 +208,12 @@ mapfile -t resolved < <(PREFIX="$PREFIX" engine_paths "$TERMUX_DEB_ROOT$PREFIX/b
 assert_payload "$TERMUX_DEB_ROOT$PREFIX/share/uraam" "Termux .deb"
 pass "Termux .deb layout contains and resolves the catalogue and profiles"
 
-# The release workflow must keep shipping the catalogue in both packages.
-copies="$(grep -c 'cp -r Configs ' "$ROOT/.github/workflows/build-releases.yml" || true)"
-(( copies >= 2 )) || fail "build-releases.yml no longer copies Configs into both packages"
+# The release workflow must keep shipping the catalogue in both packages,
+# either inline or through the hybrid assembler it calls.
+workflow_copies="$(grep -c 'cp -r Configs ' "$ROOT/.github/workflows/build-releases.yml" || true)"
+assembler_copies="$(grep -c 'cp -r "\$REPO/Configs' "$ROOT/spike/rust-api/packaging/build-hybrid-deb.sh" 2>/dev/null || true)"
+(( workflow_copies + assembler_copies >= 2 )) ||
+    fail "the release path no longer copies Configs into both packages"
 pass "release packaging ships Configs in the Debian and Termux packages"
 
 # ---------------------------------------------------------------------------

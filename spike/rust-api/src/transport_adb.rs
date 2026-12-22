@@ -377,8 +377,14 @@ mod tests {
     use std::path::PathBuf;
 
     fn mock_adb(name: &str, body: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("uraam-adb-test-{}-{}", std::process::id(), name));
+        // Unique per call: parallel tests never write the same mock twice.
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "uraam-adb-test-{}-{}-{}",
+            std::process::id(),
+            name,
+            COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("adb");
         fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
@@ -395,12 +401,24 @@ mod tests {
         timeout_ms: u64,
         cap: usize,
     ) -> Result<CommandOutput, TransportError> {
-        run_program(
-            program,
-            &["shell".to_owned()],
-            Duration::from_millis(timeout_ms),
-            cap,
-        )
+        // A freshly written executable can transiently be ETXTBSY while
+        // parallel tests run; retry the spawn, never an assertion.
+        let mut last = Err(TransportError::Unavailable);
+        for _ in 0..5 {
+            match run_program(
+                program,
+                &["shell".to_owned()],
+                Duration::from_millis(timeout_ms),
+                cap,
+            ) {
+                Err(TransportError::Unavailable) => {
+                    last = Err(TransportError::Unavailable);
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                other => return other,
+            }
+        }
+        last
     }
 
     #[test]
