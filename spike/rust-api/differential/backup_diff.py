@@ -10,6 +10,7 @@ oracle.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import random
@@ -131,6 +132,18 @@ class Workspace:
                     "com.example.unsafe": {"removal": "Unsafe"},
                     "com.example.unknown": {"removal": "Bogus"},
                     "com.android.systemui": {"removal": "Recommended"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        # The test catalogue is pinned by its own manifest: never implicit.
+        (root / "source.json").write_text(
+            json.dumps(
+                {
+                    "source_revision": "fixture",
+                    "catalogue_sha256": hashlib.sha256(
+                        self.catalogue.read_bytes()
+                    ).hexdigest(),
                 }
             ),
             encoding="utf-8",

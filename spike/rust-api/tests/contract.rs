@@ -936,9 +936,10 @@ fn the_catalogue_is_selected_only_by_an_explicit_path() {
                     .next()
                     .unwrap_or(token);
                 if name.to_ascii_lowercase().contains("catalog") {
-                    assert_eq!(
-                        name,
-                        "--catalogue",
+                    // Two explicit selectors only: a path, and the exact hash
+                    // that approves an unpinned catalogue.
+                    assert!(
+                        name == "--catalogue" || name == "--allow-unpinned-catalogue",
                         "{}:{}: unexpected catalogue option",
                         file.display(),
                         number + 1
@@ -958,6 +959,21 @@ fn the_catalogue_is_selected_only_by_an_explicit_path() {
         checked += 1;
     }
     assert!(checked >= 5, "expected to scan the whole crate");
+}
+
+#[test]
+fn the_shipped_catalogue_is_pinned_to_its_manifest_hash() {
+    use uraam_api::catalogue_source::CatalogueSource;
+
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Configs/uad");
+    let source = CatalogueSource::load(
+        &directory.join("uad_lists.json"),
+        &directory.join("source.json"),
+        None,
+    )
+    .expect("the shipped catalogue is pinned by its manifest");
+    assert!(source.pinned());
+    assert!(!source.approved());
 }
 
 #[test]

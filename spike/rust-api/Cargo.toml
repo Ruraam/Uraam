@@ -11,9 +11,9 @@ path = "src/lib.rs"
 
 [features]
 # Simulation is a development and test surface: fixtures and scripted
-# transports. A production build uses --no-default-features, where no
+# transports. It is opt-in: a standard build is a production build, where no
 # fixture can be selected, by option or by environment variable.
-default = ["simulation"]
+default = []
 simulation = []
 
 [[bin]]

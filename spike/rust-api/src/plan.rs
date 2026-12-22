@@ -343,6 +343,9 @@ pub struct PlanSnapshot {
     pub identity: PlanIdentity,
     pub inventory: InventorySnapshot,
     pub catalogue_revision: String,
+    /// Content hash of the catalogue: two catalogues with the same revision
+    /// string are still different.
+    pub catalogue_sha256: String,
 }
 
 /// Why a plan is no longer usable against the current session.
@@ -421,6 +424,7 @@ pub struct Plan {
     identity: PlanIdentity,
     inventory: InventorySnapshot,
     catalogue_revision: String,
+    catalogue_sha256: String,
     entries: Vec<PlanEntry>,
     operations: Vec<PlannedOperation>,
     summary: PlanSummary,
@@ -432,6 +436,7 @@ pub struct PlanInputs<'a> {
     pub packages: &'a [PackageId],
     pub installed: &'a InstalledPackages,
     pub catalogue: &'a Catalogue,
+    pub catalogue_sha256: &'a str,
     pub protection: Protection,
     pub action: PlanAction,
     pub selection: Option<&'a str>,
@@ -566,6 +571,7 @@ impl Plan {
             identity: inputs.identity,
             inventory: InventorySnapshot::from_installed(inputs.installed),
             catalogue_revision: inputs.catalogue.revision().to_owned(),
+            catalogue_sha256: inputs.catalogue_sha256.to_owned(),
             entries,
             operations,
             summary,
@@ -602,12 +608,15 @@ impl Plan {
         identity: &PlanIdentity,
         inventory: &InventorySnapshot,
         catalogue_revision: &str,
+        catalogue_sha256: &str,
     ) -> PlanState {
         let mut reasons = self.identity.differences(identity);
         if self.inventory != *inventory {
             reasons.push(StaleReason::InventoryChanged);
         }
-        if self.catalogue_revision != catalogue_revision {
+        if self.catalogue_revision != catalogue_revision
+            || self.catalogue_sha256 != catalogue_sha256
+        {
             reasons.push(StaleReason::CatalogueChanged);
         }
         if reasons.is_empty() {
@@ -622,6 +631,7 @@ impl Plan {
             identity: self.identity.clone(),
             inventory: self.inventory.clone(),
             catalogue_revision: self.catalogue_revision.clone(),
+            catalogue_sha256: self.catalogue_sha256.clone(),
         }
     }
 
@@ -646,7 +656,10 @@ impl Plan {
             "profile": self.profile,
             "identity": self.identity.to_json(),
             "inventory": self.inventory.to_json(),
-            "catalogue": {"revision": self.catalogue_revision},
+            "catalogue": {
+                "revision": self.catalogue_revision,
+                "sha256": self.catalogue_sha256
+            },
             "entries": self.entries.iter().map(PlanEntry::to_json).collect::<Vec<_>>(),
             "refused": refused,
             "operations": self.operations.iter().map(PlannedOperation::to_json).collect::<Vec<_>>(),
@@ -676,10 +689,15 @@ impl PlanSnapshot {
             .pointer("/catalogue/revision")
             .and_then(Value::as_str)
             .ok_or_else(|| PlanError::InvalidPlan("missing catalogue.revision".to_owned()))?;
+        let catalogue_sha256 = value
+            .pointer("/catalogue/sha256")
+            .and_then(Value::as_str)
+            .ok_or_else(|| PlanError::InvalidPlan("missing catalogue.sha256".to_owned()))?;
         Ok(Self {
             identity: PlanIdentity::from_json(identity)?,
             inventory: InventorySnapshot::from_json(inventory)?,
             catalogue_revision: catalogue_revision.to_owned(),
+            catalogue_sha256: catalogue_sha256.to_owned(),
         })
     }
 
@@ -688,7 +706,10 @@ impl PlanSnapshot {
         json!({
             "identity": self.identity.to_json(),
             "inventory": self.inventory.to_json(),
-            "catalogue": {"revision": self.catalogue_revision}
+            "catalogue": {
+                "revision": self.catalogue_revision,
+                "sha256": self.catalogue_sha256
+            }
         })
     }
 
@@ -713,11 +734,13 @@ pub fn current_snapshot(
     identity: PlanIdentity,
     inventory: &InstalledPackages,
     catalogue_revision: &str,
+    catalogue_sha256: &str,
 ) -> PlanSnapshot {
     PlanSnapshot {
         identity,
         inventory: InventorySnapshot::from_installed(inventory),
         catalogue_revision: catalogue_revision.to_owned(),
+        catalogue_sha256: catalogue_sha256.to_owned(),
     }
 }
 
@@ -787,6 +810,7 @@ mod tests {
             packages,
             installed,
             catalogue,
+            catalogue_sha256: "rev-sha256",
             protection: Protection::URAAM,
             action: PlanAction::Uninstall,
             selection,
@@ -965,7 +989,7 @@ mod tests {
         let catalogue = catalogue();
         let plan = Plan::build(inputs(&packages, &installed, &catalogue, None)).unwrap();
         assert_eq!(
-            plan.check(&identity("Phone"), plan.inventory(), "rev1"),
+            plan.check(&identity("Phone"), plan.inventory(), "rev1", "rev-sha256"),
             PlanState::Fresh
         );
 
@@ -976,23 +1000,33 @@ mod tests {
                 identity("Other"),
                 plan.inventory().clone(),
                 "rev1",
+                "sha1",
                 StaleReason::ModelChanged,
             ),
             (
                 identity("Phone"),
                 changed_inventory,
                 "rev1",
+                "sha1",
                 StaleReason::InventoryChanged,
             ),
             (
                 identity("Phone"),
                 plan.inventory().clone(),
                 "rev2",
+                "sha1",
+                StaleReason::CatalogueChanged,
+            ),
+            (
+                identity("Phone"),
+                plan.inventory().clone(),
+                "rev1",
+                "sha2",
                 StaleReason::CatalogueChanged,
             ),
         ];
-        for (identity, inventory, revision, expected) in cases {
-            let state = plan.check(&identity, &inventory, revision);
+        for (identity, inventory, revision, sha, expected) in cases {
+            let state = plan.check(&identity, &inventory, revision, sha);
             assert!(!state.is_fresh());
             assert!(state.reasons().contains(&expected), "{state:?}");
         }
@@ -1006,9 +1040,9 @@ mod tests {
         let plan = Plan::build(inputs(&packages, &installed, &catalogue, None)).unwrap();
         let value = plan.to_json();
         let snapshot = PlanSnapshot::from_json(&value).unwrap();
-        let current = current_snapshot(identity("Phone"), &installed, "rev1");
+        let current = current_snapshot(identity("Phone"), &installed, "rev1", "sha1");
         assert_eq!(snapshot.check(&current), PlanState::Fresh);
-        let moved = current_snapshot(identity("Other"), &installed, "rev1");
+        let moved = current_snapshot(identity("Other"), &installed, "rev1", "sha1");
         assert_eq!(
             snapshot.check(&moved),
             PlanState::Stale(vec![StaleReason::ModelChanged])
@@ -1022,6 +1056,7 @@ mod tests {
             json!({"identity": {}}),
             json!({"identity": {"backend": "ADB", "serial": 3}}),
             json!({"identity": {"backend": "ADB", "model": "m", "oem": "o", "rom": {"name": "n", "version": "v"}}, "inventory": {"count": 1, "packages": []}, "catalogue": {"revision": "r"}}),
+            json!({"identity": {"backend": "ADB", "model": "m", "oem": "o", "rom": {"name": "n", "version": "v"}}, "inventory": {"count": 1, "packages": []}, "catalogue": {"revision": "r", "sha256": "s"}, "operations": [{"package": "com.example.a", "action": "uninstall"}]}),
         ] {
             assert!(PlanSnapshot::from_json(&value).is_err(), "{value}");
         }

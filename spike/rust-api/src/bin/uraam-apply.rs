@@ -16,6 +16,7 @@ use uraam_api::api::{read_identity, read_package_list};
 use uraam_api::apply::SimulatedApplyTransport;
 use uraam_api::apply::{ApplyError, ApplyPlanView, ApplyRequest, ApplyState, apply};
 use uraam_api::backup::Backup;
+use uraam_api::catalogue_source::CatalogueSource;
 use uraam_api::contract::{EXIT_ENGINE, EXIT_USAGE, error_body};
 use uraam_api::limits::Limits;
 use uraam_api::plan::PlanIdentity;
@@ -24,7 +25,6 @@ use uraam_api::state::DeviceInventoryState;
 use uraam_api::transport::{PackageListMode, Session};
 use uraam_api::transport_adb::AdbApplyTransport;
 
-use uraam_core::catalogue::Catalogue;
 #[cfg(feature = "simulation")]
 use uraam_core::inventory::InstalledPackages;
 #[cfg(feature = "simulation")]
@@ -53,6 +53,7 @@ struct Options {
     backup: Option<String>,
     catalogue: Option<String>,
     manifest: Option<String>,
+    allow_unpinned: Option<String>,
     fixture: Option<String>,
     adb: bool,
     script: Option<String>,
@@ -90,6 +91,7 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
         backup: None,
         catalogue: None,
         manifest: None,
+        allow_unpinned: None,
         fixture: None,
         adb: false,
         script: None,
@@ -106,6 +108,10 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
             "--backup" => options.backup = Some(next_value(args, &mut index, "--backup")?),
             "--catalogue" => options.catalogue = Some(next_value(args, &mut index, "--catalogue")?),
             "--manifest" => options.manifest = Some(next_value(args, &mut index, "--manifest")?),
+            "--allow-unpinned-catalogue" => {
+                options.allow_unpinned =
+                    Some(next_value(args, &mut index, "--allow-unpinned-catalogue")?)
+            }
             "--fixture" => options.fixture = Some(next_value(args, &mut index, "--fixture")?),
             "--script" => options.script = Some(next_value(args, &mut index, "--script")?),
             "--confirm" => options.confirmation = Some(next_value(args, &mut index, "--confirm")?),
@@ -160,8 +166,13 @@ fn run(options: &Options) -> Result<Value, Failure> {
                 .unwrap_or(Path::new("."))
                 .join("source.json")
         });
-    let catalogue = Catalogue::load(&catalogue_path, &manifest)
-        .map_err(|error| Failure::new(EXIT_ENGINE, format!("cannot load catalogue: {error}")))?;
+    let source = CatalogueSource::load(
+        &catalogue_path,
+        &manifest,
+        options.allow_unpinned.as_deref(),
+    )
+    .map_err(|error| Failure::new(EXIT_ENGINE, error.to_string()))?;
+    let catalogue = source.catalogue();
     let active = ActiveTransport::open(options.fixture.clone(), options.adb)
         .map_err(|error| Failure::new(EXIT_ENGINE, error.to_string()))?;
     let limits = Limits::from_env();
@@ -188,6 +199,7 @@ fn run(options: &Options) -> Result<Value, Failure> {
                 disabled,
             },
             catalogue_revision: catalogue.revision().to_owned(),
+            catalogue_sha256: source.sha256().to_owned(),
         })
     };
     let journal = options
@@ -202,7 +214,7 @@ fn run(options: &Options) -> Result<Value, Failure> {
         plan: &plan,
         backup: &backup,
         backup_path: options.backup.as_deref().expect("checked"),
-        catalogue: &catalogue,
+        catalogue,
         lock_path: Path::new(&lock),
         journal_path: Path::new(&journal),
         confirmation: options.confirmation.as_deref().expect("checked"),

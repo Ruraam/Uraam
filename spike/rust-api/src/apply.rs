@@ -86,6 +86,7 @@ pub struct ApplyState {
     pub identity: PlanIdentity,
     pub inventory: DeviceInventoryState,
     pub catalogue_revision: String,
+    pub catalogue_sha256: String,
 }
 
 /// The part of a plan an apply needs, constructible from a live plan or from
@@ -205,17 +206,26 @@ pub struct ApplyReport {
     cancelled: bool,
     simulated: bool,
     confirmation: String,
+    catalogue_revision: String,
+    catalogue_sha256: String,
     entries: Vec<ApplyEntry>,
     journal_final: JournalState,
     journal_error: Option<String>,
 }
 
 impl ApplyReport {
-    fn cancelled_report(simulated: bool, journal_final: JournalState) -> Self {
+    fn cancelled_report(
+        simulated: bool,
+        journal_final: JournalState,
+        catalogue_revision: String,
+        catalogue_sha256: String,
+    ) -> Self {
         Self {
             cancelled: true,
             simulated,
             confirmation: "cancelled".to_owned(),
+            catalogue_revision,
+            catalogue_sha256,
             entries: Vec::new(),
             journal_final,
             journal_error: None,
@@ -255,6 +265,10 @@ impl ApplyReport {
             "device_mutated": !self.simulated && !self.cancelled,
             "cancelled": self.cancelled,
             "confirmation": self.confirmation,
+            "catalogue": {
+                "revision": self.catalogue_revision,
+                "sha256": self.catalogue_sha256
+            },
             "entries": self.entries.iter().map(|entry| {
                 let mut value = json!({
                     "package": entry.package.as_str(),
@@ -381,6 +395,7 @@ where
         identity: state.identity.clone(),
         inventory: active_inventory,
         catalogue_revision: state.catalogue_revision.clone(),
+        catalogue_sha256: state.catalogue_sha256.clone(),
     };
     match request.plan.snapshot.check(&current) {
         PlanState::Fresh => {}
@@ -470,6 +485,8 @@ where
         return Ok(ApplyReport::cancelled_report(
             transport.is_simulated(),
             journal_final,
+            state.catalogue_revision.clone(),
+            state.catalogue_sha256.clone(),
         ));
     }
 
@@ -522,6 +539,8 @@ where
             index: index + 1,
             total,
             identity: Some(JournalIdentity::from_plan(&state.identity)),
+            catalogue_revision: Some(state.catalogue_revision.clone()),
+            catalogue_sha256: Some(state.catalogue_sha256.clone()),
             plan_sha256: Some(plan_sha256.clone()),
             backup_path: Some(request.backup_path.to_owned()),
             backup_sha256: Some(backup_sha256.clone()),
@@ -657,6 +676,8 @@ where
     Ok(ApplyReport {
         cancelled: false,
         simulated: transport.is_simulated(),
+        catalogue_revision: state.catalogue_revision.clone(),
+        catalogue_sha256: state.catalogue_sha256.clone(),
         confirmation: "accepted".to_owned(),
         entries,
         journal_final,
@@ -801,6 +822,8 @@ pub struct JournalRecord {
     pub index: usize,
     pub total: usize,
     pub identity: Option<JournalIdentity>,
+    pub catalogue_revision: Option<String>,
+    pub catalogue_sha256: Option<String>,
     pub plan_sha256: Option<String>,
     pub backup_path: Option<String>,
     pub backup_sha256: Option<String>,
@@ -820,6 +843,10 @@ impl JournalRecord {
             "total": self.total,
             "timestamp": self.timestamp,
             "identity": self.identity.as_ref().map(JournalIdentity::to_json),
+            "catalogue": {
+                "revision": self.catalogue_revision,
+                "sha256": self.catalogue_sha256
+            },
             "plan_sha256": self.plan_sha256,
             "backup": {"path": self.backup_path, "sha256": self.backup_sha256},
             "package_before": self.package_before.map(PackageState::as_str),
@@ -839,6 +866,18 @@ impl JournalRecord {
             index: object.get("index").and_then(Value::as_u64).unwrap_or(0) as usize,
             total: object.get("total").and_then(Value::as_u64).unwrap_or(0) as usize,
             identity: object.get("identity").and_then(JournalIdentity::from_json),
+            catalogue_revision: object
+                .get("catalogue")
+                .and_then(Value::as_object)
+                .and_then(|catalogue| catalogue.get("revision"))
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            catalogue_sha256: object
+                .get("catalogue")
+                .and_then(Value::as_object)
+                .and_then(|catalogue| catalogue.get("sha256"))
+                .and_then(Value::as_str)
+                .map(str::to_owned),
             plan_sha256: object
                 .get("plan_sha256")
                 .and_then(Value::as_str)
@@ -1439,6 +1478,7 @@ mod tests {
             packages: &packages,
             installed: &active,
             catalogue: &catalogue(),
+            catalogue_sha256: "rev-sha",
             protection: Protection::URAAM,
             action: PlanAction::Uninstall,
             selection: Some(&selection.join(",")),
@@ -1476,6 +1516,7 @@ mod tests {
             identity: identity("Phone"),
             inventory,
             catalogue_revision: "rev".to_owned(),
+            catalogue_sha256: "rev-sha".to_owned(),
         }
     }
 
@@ -1779,6 +1820,8 @@ mod tests {
             index: 1,
             total: 1,
             identity: Some(JournalIdentity::from_plan(&identity("Phone"))),
+            catalogue_revision: Some("rev".to_owned()),
+            catalogue_sha256: Some("rev-sha".to_owned()),
             plan_sha256: Some("p".to_owned()),
             backup_path: Some("b".to_owned()),
             backup_sha256: Some("h".to_owned()),
@@ -1929,7 +1972,10 @@ mod tests {
         let mut document = json!({
             "identity": valid.snapshot().identity.to_json(),
             "inventory": valid.snapshot().inventory.to_json(),
-            "catalogue": {"revision": valid.snapshot().catalogue_revision},
+            "catalogue": {
+                "revision": valid.snapshot().catalogue_revision,
+                "sha256": valid.snapshot().catalogue_sha256
+            },
             "operations": [{"package": "android", "action": "uninstall"}]
         });
         assert!(matches!(
@@ -2006,6 +2052,90 @@ mod tests {
         .unwrap();
         let value = report.to_json();
         assert_eq!(value["simulated"], false);
+        assert_eq!(value["device_mutated"], false);
+    }
+
+    #[test]
+    fn flags_are_correct_for_success_cancel_partial_and_uncertain() {
+        let (dir, view, saved, catalogue, inventory) = normal_setup();
+        let lock = dir.path().join("apply.lock");
+        let journal_path = dir.path().join("journal.json");
+
+        // Simulated success: never a device mutation.
+        let mut transport = scripted();
+        let value = apply(
+            request(&view, &saved, &catalogue, &lock, &journal_path, "APPLY 2"),
+            || Ok(state(inventory.clone())),
+            &mut transport,
+        )
+        .unwrap()
+        .to_json();
+        assert_eq!(value["simulated"], true);
+        assert_eq!(value["device_mutated"], false);
+
+        // Real partial apply (a applied, b timed out): the device was mutated.
+        let partial_journal = dir.path().join("journal-partial.json");
+        let mut transport = RealLike(
+            SimulatedApplyTransport::new(inventory.clone())
+                .script("com.example.a", vec![ApplyResponse::Success])
+                .script("com.example.b", vec![ApplyResponse::Timeout]),
+        );
+        let value = apply(
+            request(
+                &view,
+                &saved,
+                &catalogue,
+                &lock,
+                &partial_journal,
+                "APPLY 2",
+            ),
+            || Ok(state(inventory.clone())),
+            &mut transport,
+        )
+        .unwrap()
+        .to_json();
+        assert_eq!(value["summary"]["applied"], 1);
+        assert_eq!(value["summary"]["uncertain"], 1);
+        assert_eq!(value["simulated"], false);
+        assert_eq!(value["device_mutated"], true);
+
+        // Real uncertain on the very first operation: the mutation may have
+        // happened, so it is never reported as a certain absence.
+        let uncertain_journal = dir.path().join("journal-uncertain.json");
+        let mut transport = RealLike(
+            SimulatedApplyTransport::new(inventory.clone())
+                .script("com.example.a", vec![ApplyResponse::Timeout])
+                .script("com.example.b", vec![ApplyResponse::Success]),
+        );
+        let value = apply(
+            request(
+                &view,
+                &saved,
+                &catalogue,
+                &lock,
+                &uncertain_journal,
+                "APPLY 2",
+            ),
+            || Ok(state(inventory.clone())),
+            &mut transport,
+        )
+        .unwrap()
+        .to_json();
+        assert_eq!(value["entries"][0]["state"], "UNCERTAIN");
+        assert_eq!(value["simulated"], false);
+        assert_eq!(value["device_mutated"], true);
+
+        // Simulated uncertain: still no real device mutation.
+        let mut transport = SimulatedApplyTransport::new(inventory.clone())
+            .script("com.example.a", vec![ApplyResponse::Timeout]);
+        let value = apply(
+            request(&view, &saved, &catalogue, &lock, &journal_path, "APPLY 2"),
+            || Ok(state(inventory)),
+            &mut transport,
+        )
+        .unwrap()
+        .to_json();
+        assert_eq!(value["simulated"], true);
         assert_eq!(value["device_mutated"], false);
     }
 

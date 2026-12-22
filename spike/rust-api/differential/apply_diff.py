@@ -9,6 +9,7 @@ per-package outcome and the final journal state.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -89,9 +90,16 @@ def write_repo(workspace: Path):
     (repo / "Configs" / "uad").mkdir(parents=True)
     (repo / "Configs" / "debloat").mkdir(parents=True)
     shutil.copyfile(REPO / "uraam.sh", repo / "uraam.sh")
-    (repo / "Configs" / "uad" / "uad_lists.json").write_text(json.dumps(CATALOGUE), encoding="utf-8")
+    catalogue_text = json.dumps(CATALOGUE)
+    (repo / "Configs" / "uad" / "uad_lists.json").write_text(catalogue_text, encoding="utf-8")
     (repo / "Configs" / "uad" / "source.json").write_text(
-        json.dumps({"source_revision": "fixture"}), encoding="utf-8"
+        json.dumps(
+            {
+                "source_revision": "fixture",
+                "catalogue_sha256": hashlib.sha256(catalogue_text.encode()).hexdigest(),
+            }
+        ),
+        encoding="utf-8",
     )
     (repo / "Configs" / "debloat" / "Test.json").write_text(
         json.dumps(

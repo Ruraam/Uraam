@@ -10,6 +10,7 @@
 pub mod api;
 pub mod apply;
 pub mod backup;
+pub mod catalogue_source;
 pub mod cli;
 pub mod contract;
 pub mod device;

@@ -14,6 +14,7 @@ The Rust binaries never invoke either.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -72,10 +73,14 @@ def run_case(case: Case, workspace: Path):
     (repo / "Configs" / "uad").mkdir(parents=True)
     (repo / "Configs" / "debloat").mkdir(parents=True)
     shutil.copyfile(REPO / "uraam.sh", repo / "uraam.sh")
-    (repo / "Configs" / "uad" / "uad_lists.json").write_text(
-        json.dumps(case.catalogue), encoding="utf-8"
+    catalogue_text = json.dumps(case.catalogue)
+    (repo / "Configs" / "uad" / "uad_lists.json").write_text(catalogue_text, encoding="utf-8")
+    # Keep the real revision name but pin the synthetic catalogue's own hash.
+    manifest = json.loads((REPO / "Configs" / "uad" / "source.json").read_text(encoding="utf-8"))
+    manifest["catalogue_sha256"] = hashlib.sha256(catalogue_text.encode()).hexdigest()
+    (repo / "Configs" / "uad" / "source.json").write_text(
+        json.dumps(manifest), encoding="utf-8"
     )
-    shutil.copyfile(REPO / "Configs" / "uad" / "source.json", repo / "Configs" / "uad" / "source.json")
     profile = repo / "Configs" / "debloat" / "Test.json"
     write_profile(profile, case.packages)
 

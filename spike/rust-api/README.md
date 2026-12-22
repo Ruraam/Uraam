@@ -73,17 +73,44 @@ The **fixture-backed simulator** (`--fixture FILE`) is parameterized by
 - **non-zero exit codes**;
 - **device absent** (`backend: null` or `available: false`).
 
-**Simulation is a Cargo feature** (`simulation`, on by default). In a
-production build (`cargo build --no-default-features`) the fixture option is
-refused and `URAAM_API_FIXTURE` is never read; the scripted apply transport is
-not reachable either. The document says so, the source scan and the
-production-build CI step prove it.
+**Simulation is an opt-in Cargo feature** (`--features simulation`). A
+standard build is a production build: the fixture option is refused and
+`URAAM_API_FIXTURE` is never read, and the scripted apply transport is not
+reachable either. The document says so, the source scan and the CI
+production-build step prove it.
 
 `Session` wraps a transport and guards device identity: two reads of the same
 property must agree. A disagreement is refused with code 5 instead of emitting
 mixed metadata. The Bash API reads properties independently and would emit
 mixed metadata; this is a deliberate **stricter** divergence, reported in
 `CONTRACT.md`, never a permissive one.
+
+## Catalogue policy
+
+A catalogue is only ever selected by an explicit `--catalogue PATH` (plus an
+optional `--manifest`); there is no environment variable, no default path and
+no hidden option. On top of that, `CatalogueSource` enforces substitution
+rules:
+
+- **Pinned**: the adjacent `source.json` carries `catalogue_sha256`, the exact
+  SHA-256 of the catalogue file. The shipped catalogue is pinned
+  (`Configs/uad/source.json`), and a contract test fails if the pin is not
+  updated with the catalogue. A manifest that claims another hash is refused
+  (`HashMismatch`), even with an approval.
+- **Unpinned** (no hash in the manifest): refused by default. The exact hash
+  must be approved explicitly with `--allow-unpinned-catalogue <sha256>`;
+  a different approval is an error, never silently ignored.
+- **Revision naming**: an unpinned catalogue is named
+  `unpinned+sha256:<hash>`, never the bare `unknown` fallback, so two
+  different catalogues can never share a revision. A pinned catalogue keeps
+  the manifest revision (or `sha256:<hash>` if the manifest names none).
+- The catalogue `{revision, sha256}` is reported by `uraam-plan` and
+  `uraam-apply`, saved in the plan snapshot (revalidation compares both) and
+  written in every apply journal event.
+
+The test catalogues of the differentials are temporary files whose manifest
+carries their own hash; nothing about them is implicit, and the production
+catalogue path is never substituted.
 
 ## Fixture format
 
@@ -129,10 +156,12 @@ pre-merge normalization is used any more.
 ## Commands
 
 ```bash
-cargo test --locked
+cargo test --locked                     # production build
+cargo test --locked --features simulation
 cargo clippy --locked --all-targets -- -D warnings
+cargo clippy --locked --features simulation --all-targets -- -D warnings
 bash differential/run.sh          # tests + differential against the branch oracle
-python3 differential/bench_api.py # timings
+python3 differential/bench_api.py # timings (release binaries built with --features simulation)
 
 # against the separate Bash fix checkout
 URAAM_BASH_API=/tmp/uraam-fixed/uraam-api.sh \
@@ -143,13 +172,15 @@ python3 differential/api_diff.py
 ## Targets and sizes
 
 Release profile: Cargo defaults (opt-level 3, no LTO, 16 codegen units,
-panic=unwind, no strip). Sizes are `llvm-strip-19` on copies.
+panic=unwind, no strip). Sizes are `llvm-strip-19` on copies of the default
+(production) build; the read-only Termux smoke used the fixture build, which
+differs only by the opt-in simulation surface.
 
 | Target | Unstripped | Stripped | Status |
 |---|---:|---:|---|
-| aarch64-unknown-linux-gnu (glibc) | 5 089 480 B | **660 224 B** | built, executed |
-| x86_64-unknown-linux-gnu (glibc) | 5 089 424 B | **660 224 B** | built and executed natively |
-| aarch64-linux-android (Bionic, dynamic) | 5 067 488 B | **662 456 B** | built with NDK r30 sysroot + rust-lld; Termux re-execution pending (the earlier build was executed) |
+| aarch64-unknown-linux-gnu (glibc) | 5 076 840 B | **660 224 B** | built, executed |
+| x86_64-unknown-linux-gnu (glibc) | 5 076 704 B | **660 224 B** | built and executed natively |
+| aarch64-linux-android (Bionic, dynamic) | 5 015 120 B | **621 560 B** | built with NDK r30 sysroot + rust-lld; read-only Termux smoke matched glibc |
 
 `cargo build --locked` was used for all three targets; `Cargo.lock` is
 committed and unchanged by the builds.
@@ -255,17 +286,17 @@ Plan binary sizes:
 
 | Target | Unstripped | Stripped |
 |---|---:|---:|
-| aarch64 glibc | 5 263 584 B | **791 296 B** |
-| x86_64 glibc | 5 263 528 B | **791 296 B** |
-| aarch64 Bionic dynamic | 5 186 368 B | **739 504 B** |
+| aarch64 glibc | 5 265 632 B | **791 296 B** |
+| x86_64 glibc | 5 265 528 B | **791 296 B** |
+| aarch64 Bionic dynamic | 5 188 848 B | **739 200 B** |
 
 Plan timing (median): real ADB 2 564.32 ms total, of which 2 431.93 ms ADB
 transport and 132.39 ms outside transport (process start, discovery, parsing,
 plan), 15 runs; 121.92 ms on the same inventory as a fixture with no transport,
 100 runs. The earlier Bionic plan build was smoked in Termux and matched
 glibc on the normalized plan (SHA-256 identical, ephemeral transfer removed
-and its absence verified); the current Bionic build has not been re-executed
-because the device is offline.
+and its absence verified); the latest read-only smoke covered the API and
+apply binaries, not the plan binary.
 
 ## Backup and restore (step 6)
 
@@ -331,9 +362,9 @@ the device.
 
 | Target | Unstripped | Stripped |
 |---|---:|---:|
-| aarch64 glibc | 5 354 784 B | **856 832 B** |
-| x86_64 glibc | 5 354 720 B | **856 832 B** |
-| aarch64 Bionic dynamic | 5 276 960 B | **804 200 B** |
+| aarch64 glibc | 5 284 144 B | **791 296 B** |
+| x86_64 glibc | 5 284 136 B | **791 296 B** |
+| aarch64 Bionic dynamic | 5 262 976 B | **791 560 B** |
 
 Timing (median): backup creation on the real device 1 666.12 ms total,
 1 623.38 ms ADB transport, 42.74 ms outside; restore dry-run 1 570.44 ms total,
@@ -341,7 +372,8 @@ Timing (median): backup creation on the real device 1 666.12 ms total,
 16.17 ms (50 runs, no transport). The earlier Bionic `uraam-backup` build was
 smoked in Termux and matched glibc on the normalized create and plan outputs
 (SHA-256 identical, ephemeral transfer removed and its absence verified); the
-current Bionic build has not been re-executed because the device is offline.
+latest read-only smoke covered the API and apply binaries, not the backup
+binary.
 
 ## Apply engine (step 7)
 
@@ -369,6 +401,19 @@ scripted apply response → on success re-read the active inventory and require
 the package to be gone → `cleared`, or `uncertain` and stop. Timeout,
 disconnection, truncation or state mismatch stop the batch with no retry; the
 report lists every package as `APPLIED`, `UNCERTAIN` or `NOT_ATTEMPTED`.
+
+**Guarded restore (same lock, same journal).** The Rust restore executor
+(`restore::execute_guarded`) takes the *same* exclusive lock as apply,
+refuses a pending `started`/`uncertain` journal, and acknowledges it only with
+`--reconcile <package>` after checking the package name, the journal identity
+and the observed package state; history is appended, never truncated. Each
+restore operation writes a `started` event (`action: restore_existing`, before
+state), then verifies the package is exactly `ACTIVE` before `cleared`, or
+leaves `uncertain` and stops on timeout, truncation, failure or mismatch.
+Acknowledging a journal is its own step: the same invocation does not start a
+new mutation. The native cycle `ACTIVE → UNINSTALLED_FOR_USER → ACTIVE` is an
+integration test on one lock and one journal, and failure injections are
+covered. The transport is still simulated: no real restore is implemented.
 
 **Journal and recovery (hardened after the step-7 audit).**
 
@@ -404,9 +449,9 @@ garbage confirmation.
 
 | Target | Unstripped | Stripped | Status |
 |---|---:|---:|---|
-| aarch64 glibc | 5 443 544 B | **922 368 B** | built, executed |
-| x86_64 glibc | 5 443 448 B | **922 368 B** | built and executed natively |
-| aarch64 Bionic dynamic | 5 385 144 B | **888 328 B** | built with NDK r30 sysroot + rust-lld; Termux re-execution pending (the earlier build was executed) |
+| aarch64 glibc | 5 349 664 B | **856 832 B** | built, executed |
+| x86_64 glibc | 5 349 560 B | **856 832 B** | built and executed natively |
+| aarch64 Bionic dynamic | 5 283 968 B | **813 096 B** | built with NDK r30 sysroot + rust-lld; read-only Termux smoke matched glibc |
 
 Timing (median): fixture-driven hardened chain 61.02 ms (50 runs, no
 transport). The real-device split measured in step 7 (2 645.52 ms total,
@@ -560,6 +605,10 @@ differentials is a temporary path passed explicitly.
   Rust is stricter here; no permissive operation results.
 - The plan JSON carries the device serial because revalidation needs it;
   reports and logs must redact it.
+- A plan saved before the catalogue policy has no `catalogue.sha256` and is
+  refused by apply (`missing catalogue.sha256`): regenerate it. The backup
+  file carries the catalogue revision, not its hash; apply binds the hash
+  through the plan snapshot.
 - Effective restoration is not implemented: it needs a mutating command, a
   journal and a separate Go from Rom. This step stops at dry-run/simulation.
 - Bash-produced backups are legacy-unverified: no identity, inventory or
@@ -581,6 +630,12 @@ differentials is a temporary path passed explicitly.
   changed system state.
 - The journal recovery path is exercised in Rust tests and in the crash
   harness, not against a real interrupted device operation.
+- The Bash and Rust engines share `Logs/debloat/active-operation.json` and the
+  lock, but not the journal format: each refuses a pending journal written by
+  the other (fail-closed) and reconciliation is engine-specific. Unifying the
+  format is a separate design decision.
+- SIGKILL resilience is demonstrated; durability under a real power loss is
+  not (the fsync order is the argument, a container cannot cut power).
 - CI: `.github/workflows/rust-api-spike.yml` runs the glibc tests and the
   fixture differentials on ubuntu-latest; the real-device differentials and
   the SHIZUKU scenarios run locally.

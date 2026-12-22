@@ -12,6 +12,7 @@
 //! deliberately does not add.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::Path;
 
 use serde_json::{Value, json};
 
@@ -21,8 +22,11 @@ use uraam_core::package::{PackageGrammar, PackageId, ProfileAddressableId};
 use uraam_core::protection::Protection;
 use uraam_core::risk::RiskLevel;
 
+use crate::apply::{ApplyError, ApplyLock, Journal, JournalIdentity, JournalRecord, JournalState};
 use crate::backup::{Backup, BackupState};
 use crate::plan::{InventorySnapshot, PlanIdentity, StaleReason};
+use crate::sha256::sha256_hex;
+use crate::state::{DeviceInventoryState, PackageState};
 
 pub const RESTORE_PLAN_SCHEMA: &str = "uraam-restore-plan-1";
 pub const MAX_SCRIPT_BYTES: u64 = 1024 * 1024;
@@ -289,11 +293,13 @@ pub enum RestoreResponse {
     Truncated,
 }
 
-/// Scripted responses and an optional identity change.
+/// Scripted responses, the simulated device inventory and an optional
+/// identity change.
 #[derive(Clone, Debug, Default)]
 pub struct RestoreScript {
     responses: BTreeMap<String, VecDeque<RestoreResponse>>,
     identity_change_after: Option<usize>,
+    inventory: DeviceInventoryState,
 }
 
 impl RestoreScript {
@@ -335,10 +341,36 @@ impl RestoreScript {
                 RestorePlanError::Script("'identity_change_after' must be an integer".to_owned())
             })? as usize),
         };
+        let inventory = match object.get("initial") {
+            Some(initial) => DeviceInventoryState {
+                all: parse_packages(initial.get("all"), "initial.all")?,
+                active: parse_packages(initial.get("active"), "initial.active")?,
+                disabled: parse_packages(initial.get("disabled"), "initial.disabled")?,
+            },
+            None => {
+                let active = parse_packages(object.get("initial_active"), "initial_active")?;
+                DeviceInventoryState {
+                    all: active.clone(),
+                    active,
+                    disabled: InstalledPackages::default(),
+                }
+            }
+        };
         Ok(Self {
             responses,
             identity_change_after,
+            inventory,
         })
+    }
+
+    /// The simulated device state, as the script sees it.
+    pub fn state(&self) -> &DeviceInventoryState {
+        &self.inventory
+    }
+
+    fn record_success(&mut self, package: &PackageId) {
+        self.inventory.active = self.inventory.active.clone().with(package.clone());
+        self.inventory.disabled = self.inventory.disabled.clone().without(package);
     }
 
     fn next(&mut self, package: &str) -> RestoreResponse {
@@ -354,6 +386,30 @@ impl RestoreScript {
             },
         }
     }
+}
+
+fn parse_packages(
+    value: Option<&Value>,
+    field: &str,
+) -> Result<InstalledPackages, RestorePlanError> {
+    let Some(value) = value else {
+        return Ok(InstalledPackages::default());
+    };
+    let list = value
+        .as_array()
+        .ok_or_else(|| RestorePlanError::Script(format!("'{field}' must be an array")))?;
+    let mut packages = Vec::new();
+    for item in list {
+        let name = item.as_str().ok_or_else(|| {
+            RestorePlanError::Script(format!("'{field}' entries must be strings"))
+        })?;
+        packages.push(
+            PackageId::parse(name, PackageGrammar::Inventory).map_err(|_| {
+                RestorePlanError::Script(format!("invalid package in {field}: {name:?}"))
+            })?,
+        );
+    }
+    Ok(InstalledPackages::from_packages(packages))
 }
 
 fn parse_response(value: &Value) -> Result<RestoreResponse, RestorePlanError> {
@@ -499,6 +555,281 @@ pub fn execute_simulated(plan: &RestorePlan, script: &mut RestoreScript) -> Rest
         }
     }
     RestoreReport { entries, stopped }
+}
+
+// ---------------------------------------------------------------------------
+// Guarded simulated restore: shared lock, journal and reconciliation
+// ---------------------------------------------------------------------------
+
+/// What a guarded restore needs besides the plan and the script.
+pub struct RestoreRunRequest<'a> {
+    pub plan: &'a RestorePlan,
+    /// The same lock file as the apply engine: apply and restore exclude each
+    /// other.
+    pub lock_path: &'a Path,
+    /// The same journal as the apply engine.
+    pub journal_path: &'a Path,
+    pub identity: &'a PlanIdentity,
+    pub catalogue_revision: &'a str,
+    pub catalogue_sha256: &'a str,
+    pub backup_path: &'a str,
+    pub backup_sha256: Option<&'a str>,
+    /// Acknowledge a pending journal for exactly this package.
+    pub reconcile: Option<&'a str>,
+}
+
+/// Report of a guarded restore. The transport is still simulated, so no real
+/// device is mutated; `device_mutated` is false and the inventory change is
+/// the script's.
+#[derive(Clone, Debug)]
+pub struct GuardedRestoreReport {
+    entries: Vec<(PackageId, PackageRestoreState)>,
+    stopped: Option<String>,
+    journal_final: JournalState,
+    reconciled: bool,
+}
+
+impl GuardedRestoreReport {
+    pub fn entries(&self) -> &[(PackageId, PackageRestoreState)] {
+        &self.entries
+    }
+
+    pub fn stopped(&self) -> Option<&str> {
+        self.stopped.as_deref()
+    }
+
+    pub fn journal_final(&self) -> &JournalState {
+        &self.journal_final
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "status": "ok",
+            "schema": "uraam-restore-report-1",
+            "simulated": true,
+            "device_mutated": false,
+            "journal_final": self.journal_final.label(),
+            "reconciled": self.reconciled,
+            "stopped": self.stopped,
+            "entries": self.entries.iter().map(|(package, state)| match state {
+                PackageRestoreState::Restored => json!({"package": package.as_str(), "state": "RESTORED"}),
+                PackageRestoreState::Failed { status, message } => json!({"package": package.as_str(), "state": "FAILED", "status": status, "message": message}),
+                PackageRestoreState::Skipped { reason } => json!({"package": package.as_str(), "state": "SKIPPED", "reason": reason}),
+                PackageRestoreState::Uncertain { reason } => json!({"package": package.as_str(), "state": "UNCERTAIN", "reason": reason}),
+            }).collect::<Vec<_>>(),
+            "counts": {
+                "restored": self.entries.iter().filter(|(_, state)| matches!(state, PackageRestoreState::Restored)).count(),
+                "failed": self.entries.iter().filter(|(_, state)| matches!(state, PackageRestoreState::Failed { .. })).count(),
+                "skipped": self.entries.iter().filter(|(_, state)| matches!(state, PackageRestoreState::Skipped { .. })).count(),
+                "uncertain": self.entries.iter().filter(|(_, state)| matches!(state, PackageRestoreState::Uncertain { .. })).count(),
+            }
+        })
+    }
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+/// Run a simulated restore under the shared mutation lock.
+///
+/// Chain: exclusive lock (the apply one) → pending journal inspected → an
+/// explicit reconcile (package, device identity, observed state) or a refusal
+/// → every operation revalidated against the observed inventory → per
+/// operation: fsynced `started` journal, scripted answer, exact `ACTIVE`
+/// verification, `cleared` or `uncertain` and stop. History is appended,
+/// never truncated.
+pub fn execute_guarded(
+    request: RestoreRunRequest<'_>,
+    script: &mut RestoreScript,
+) -> Result<GuardedRestoreReport, ApplyError> {
+    let _lock = ApplyLock::acquire(request.lock_path)?;
+    let journal = Journal::new(request.journal_path.to_path_buf());
+    let snapshot = journal.inspect()?;
+    let mut reconciled = false;
+    match &snapshot.state {
+        JournalState::Started { .. } | JournalState::Uncertain { .. } => {
+            let record = snapshot
+                .record
+                .clone()
+                .ok_or_else(|| ApplyError::JournalBlocked {
+                    package: "unknown".to_owned(),
+                })?;
+            match request.reconcile {
+                Some(given) if given == record.package => {
+                    let package =
+                        PackageId::parse(given, PackageGrammar::Inventory).map_err(|_| {
+                            ApplyError::ReconcileMismatch {
+                                expected: record.package.clone(),
+                                given: given.to_owned(),
+                            }
+                        })?;
+                    let observed = script.state().package_state(&package);
+                    journal.reconcile(given, request.identity, observed)?;
+                    reconciled = true;
+                }
+                Some(given) => {
+                    return Err(ApplyError::ReconcileMismatch {
+                        expected: record.package,
+                        given: given.to_owned(),
+                    });
+                }
+                None => {
+                    return Err(ApplyError::JournalBlocked {
+                        package: record.package,
+                    });
+                }
+            }
+        }
+        JournalState::Absent | JournalState::Cleared => {}
+    }
+
+    // Acknowledging a pending journal is its own step: this invocation records
+    // the observed state and does not start a new mutation in the same run.
+    if reconciled {
+        let journal_final =
+            journal
+                .inspect()
+                .map(|snapshot| snapshot.state)
+                .unwrap_or(JournalState::Uncertain {
+                    package: "unknown".to_owned(),
+                });
+        return Ok(GuardedRestoreReport {
+            entries: Vec::new(),
+            stopped: None,
+            journal_final,
+            reconciled,
+        });
+    }
+
+    // Revalidate every planned operation against the observed state under the
+    // lock: a package restored since the plan was built is refused, never
+    // silently re-attempted.
+    for operation in request.plan.operations() {
+        let package = operation.package();
+        let state = script.state();
+        if !state.all.contains(package) || state.active.contains(package) {
+            return Err(ApplyError::OperationNoLongerSelectable {
+                package: package.as_str().to_owned(),
+            });
+        }
+    }
+
+    let plan_sha256 = sha256_hex(request.plan.to_json().to_string().as_bytes());
+    let total = request.plan.operations().len();
+    let mut entries = Vec::new();
+    let mut stopped: Option<String> = None;
+
+    for (index, operation) in request.plan.operations().iter().enumerate() {
+        let package = operation.package().clone();
+        if let Some(reason) = &stopped {
+            entries.push((
+                package,
+                PackageRestoreState::Skipped {
+                    reason: reason.clone(),
+                },
+            ));
+            continue;
+        }
+        let before = script.state().package_state(&package);
+        let record = JournalRecord {
+            package: package.as_str().to_owned(),
+            action: Some("restore_existing".to_owned()),
+            index: index + 1,
+            total,
+            identity: Some(JournalIdentity::from_plan(request.identity)),
+            catalogue_revision: Some(request.catalogue_revision.to_owned()),
+            catalogue_sha256: Some(request.catalogue_sha256.to_owned()),
+            plan_sha256: Some(plan_sha256.clone()),
+            backup_path: Some(request.backup_path.to_owned()),
+            backup_sha256: request.backup_sha256.map(str::to_owned),
+            package_before: Some(before),
+            package_after: None,
+            reconciled: false,
+            timestamp: now_secs(),
+        };
+        if let Err(error) = journal.append_started(&record) {
+            entries.push((
+                package,
+                PackageRestoreState::Uncertain {
+                    reason: format!("JOURNAL_WRITE_FAILED: {error}"),
+                },
+            ));
+            stopped = Some("JOURNAL_WRITE_FAILED".to_owned());
+            continue;
+        }
+        match script.next(operation.package().as_str()) {
+            RestoreResponse::Success => {
+                script.record_success(&package);
+                let after = script.state().package_state(&package);
+                if after != PackageState::Active {
+                    let _ = journal.append_uncertain(&record, Some(after));
+                    entries.push((
+                        package,
+                        PackageRestoreState::Uncertain {
+                            reason: "STATE_MISMATCH".to_owned(),
+                        },
+                    ));
+                    stopped = Some("STATE_MISMATCH".to_owned());
+                } else {
+                    match journal.append_cleared(&record, Some(after), false) {
+                        Ok(()) => entries.push((package, PackageRestoreState::Restored)),
+                        Err(error) => {
+                            entries.push((
+                                package,
+                                PackageRestoreState::Uncertain {
+                                    reason: format!("JOURNAL_CLEAR_FAILED: {error}"),
+                                },
+                            ));
+                            stopped = Some("JOURNAL_CLEAR_FAILED".to_owned());
+                        }
+                    }
+                }
+            }
+            RestoreResponse::Failure { status, message } => {
+                let _ = journal.append_uncertain(&record, None);
+                entries.push((package, PackageRestoreState::Failed { status, message }));
+                stopped = Some("FAILED".to_owned());
+            }
+            RestoreResponse::Timeout => {
+                let _ = journal.append_uncertain(&record, None);
+                entries.push((
+                    package,
+                    PackageRestoreState::Uncertain {
+                        reason: "TIMEOUT".to_owned(),
+                    },
+                ));
+                stopped = Some("TIMEOUT".to_owned());
+            }
+            RestoreResponse::Truncated => {
+                let _ = journal.append_uncertain(&record, None);
+                entries.push((
+                    package,
+                    PackageRestoreState::Uncertain {
+                        reason: "TRUNCATED_OUTPUT".to_owned(),
+                    },
+                ));
+                stopped = Some("TRUNCATED_OUTPUT".to_owned());
+            }
+        }
+    }
+
+    let journal_final =
+        journal
+            .inspect()
+            .map(|snapshot| snapshot.state)
+            .unwrap_or(JournalState::Uncertain {
+                package: "unknown".to_owned(),
+            });
+    Ok(GuardedRestoreReport {
+        entries,
+        stopped,
+        journal_final,
+        reconciled: false,
+    })
 }
 
 /// Convenience for tools that want a set of packages from a backup.
@@ -722,6 +1053,341 @@ mod tests {
         assert_eq!(value["entries"][0]["state"], "FAILED");
         assert_eq!(value["entries"][1]["state"], "SKIPPED");
         assert_eq!(value["stopped"], "IDENTITY_CHANGED");
+    }
+
+    struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "uraam-restore-test-{}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn guarded_script(package: &str, response: Value, active: &[&str]) -> RestoreScript {
+        RestoreScript::from_json(&json!({
+            "initial": {
+                "all": ["com.example.ok", "com.example.ok2"],
+                "active": active,
+                "disabled": []
+            },
+            "responses": {package: [response]}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn guarded_execution_attempts_the_same_sequence_as_simulation() {
+        let mut saved = backup(&["com.example.ok", "com.example.ok2"]);
+        saved.inventory = Some(inventory(&["com.example.ok", "com.example.ok2"]));
+        let plan = RestorePlan::build(
+            &saved,
+            &identity(),
+            &installed(&["com.example.ok", "com.example.ok2"]),
+            &installed(&[]),
+            &catalogue(),
+            Protection::URAAM,
+            false,
+        )
+        .unwrap();
+        let document = json!({
+            "initial": {
+                "all": ["com.example.ok", "com.example.ok2"],
+                "active": [],
+                "disabled": []
+            },
+            "responses": {
+                "com.example.ok": [{"result": "success"}],
+                "com.example.ok2": [{"result": "timeout"}]
+            }
+        });
+        let mut plain = RestoreScript::from_json(&document).unwrap();
+        let plain_report = execute_simulated(&plan, &mut plain);
+        let plain_sequence: Vec<&str> = plain_report
+            .entries
+            .iter()
+            .map(|(package, _)| package.as_str())
+            .collect();
+
+        let dir = TempDir::new();
+        let lock = dir.path().join("apply.lock");
+        let journal = dir.path().join("journal.json");
+        let identity = identity();
+        let mut guarded = RestoreScript::from_json(&document).unwrap();
+        let guarded_report = execute_guarded(
+            RestoreRunRequest {
+                plan: &plan,
+                lock_path: &lock,
+                journal_path: &journal,
+                identity: &identity,
+                catalogue_revision: "rev",
+                catalogue_sha256: "rev-sha",
+                backup_path: "backup.json",
+                backup_sha256: None,
+                reconcile: None,
+            },
+            &mut guarded,
+        )
+        .unwrap();
+        let guarded_sequence: Vec<&str> = guarded_report
+            .entries()
+            .iter()
+            .map(|(package, _)| package.as_str())
+            .collect();
+        assert_eq!(plain_sequence, guarded_sequence);
+        assert_eq!(guarded_report.stopped(), Some("TIMEOUT"));
+    }
+
+    #[test]
+    fn guarded_restore_uses_the_shared_apply_lock() {
+        let dir = TempDir::new();
+        let lock = dir.path().join("apply.lock");
+        let journal = dir.path().join("journal.json");
+        let held = ApplyLock::acquire(&lock).unwrap();
+        let plan = plan(&["com.example.ok"]);
+        let mut script = guarded_script("com.example.ok", json!({"result": "success"}), &[]);
+        let error = execute_guarded(
+            RestoreRunRequest {
+                plan: &plan,
+                lock_path: &lock,
+                journal_path: &journal,
+                identity: &identity(),
+                catalogue_revision: "rev",
+                catalogue_sha256: "rev-sha",
+                backup_path: "backup.json",
+                backup_sha256: None,
+                reconcile: None,
+            },
+            &mut script,
+        )
+        .unwrap_err();
+        assert_eq!(error, ApplyError::Locked);
+        drop(held);
+        assert!(!journal.exists());
+    }
+
+    #[test]
+    fn guarded_restore_blocks_and_reconciles_with_identity_and_state() {
+        let dir = TempDir::new();
+        let lock = dir.path().join("apply.lock");
+        let journal = dir.path().join("journal.json");
+        let plan = plan(&["com.example.ok"]);
+
+        // A timeout leaves an uncertain journal.
+        let mut script = guarded_script("com.example.ok", json!({"result": "timeout"}), &[]);
+        let current = identity();
+        let request = |reconcile| RestoreRunRequest {
+            plan: &plan,
+            lock_path: &lock,
+            journal_path: &journal,
+            identity: &current,
+            catalogue_revision: "rev",
+            catalogue_sha256: "rev-sha",
+            backup_path: "backup.json",
+            backup_sha256: None,
+            reconcile,
+        };
+        let report = execute_guarded(request(None), &mut script).unwrap();
+        assert_eq!(
+            *report.journal_final(),
+            JournalState::Uncertain {
+                package: "com.example.ok".to_owned()
+            }
+        );
+
+        // A new run without reconciliation is refused.
+        let mut script = guarded_script("com.example.ok", json!({"result": "success"}), &[]);
+        assert!(matches!(
+            execute_guarded(request(None), &mut script),
+            Err(ApplyError::JournalBlocked { .. })
+        ));
+        // Wrong package.
+        assert!(matches!(
+            execute_guarded(request(Some("com.example.ok2")), &mut script),
+            Err(ApplyError::ReconcileMismatch { .. })
+        ));
+        // Foreign identity.
+        let mut other = identity();
+        other.model = "Other".to_owned();
+        let foreign = RestoreRunRequest {
+            plan: &plan,
+            lock_path: &lock,
+            journal_path: &journal,
+            identity: &other,
+            catalogue_revision: "rev",
+            catalogue_sha256: "rev-sha",
+            backup_path: "backup.json",
+            backup_sha256: None,
+            reconcile: Some("com.example.ok"),
+        };
+        assert_eq!(
+            execute_guarded(foreign, &mut script).unwrap_err(),
+            ApplyError::IdentityMismatch
+        );
+
+        // The exact package reconciles with the observed state and keeps the history.
+        let report = execute_guarded(request(Some("com.example.ok")), &mut script).unwrap();
+        assert_eq!(*report.journal_final(), JournalState::Cleared);
+        let snapshot = Journal::new(journal.clone()).inspect().unwrap();
+        assert_eq!(snapshot.events, 3);
+        assert!(snapshot.record.unwrap().reconciled);
+
+        // The reconciled journal no longer blocks a real (simulated) restore.
+        let mut script = guarded_script("com.example.ok", json!({"result": "success"}), &[]);
+        let report = execute_guarded(request(None), &mut script).unwrap();
+        assert_eq!(report.to_json()["counts"]["restored"], 1);
+        assert_eq!(*report.journal_final(), JournalState::Cleared);
+        assert_eq!(Journal::new(journal).inspect().unwrap().events, 5);
+    }
+
+    #[test]
+    fn guarded_restore_verifies_uninstalled_to_active() {
+        let dir = TempDir::new();
+        let lock = dir.path().join("apply.lock");
+        let journal = dir.path().join("journal.json");
+        let plan = plan(&["com.example.ok"]);
+        let mut script = guarded_script("com.example.ok", json!({"result": "success"}), &[]);
+        let package = id("com.example.ok");
+        assert_eq!(
+            script.state().package_state(&package),
+            PackageState::UninstalledForUser
+        );
+        let report = execute_guarded(
+            RestoreRunRequest {
+                plan: &plan,
+                lock_path: &lock,
+                journal_path: &journal,
+                identity: &identity(),
+                catalogue_revision: "rev",
+                catalogue_sha256: "rev-sha",
+                backup_path: "backup.json",
+                backup_sha256: Some("sha"),
+                reconcile: None,
+            },
+            &mut script,
+        )
+        .unwrap();
+        assert_eq!(script.state().package_state(&package), PackageState::Active);
+        assert_eq!(report.stopped(), None);
+        let events = {
+            let snapshot = Journal::new(journal).inspect().unwrap();
+            assert_eq!(snapshot.state, JournalState::Cleared);
+            assert_eq!(snapshot.events, 2);
+            snapshot.record.unwrap()
+        };
+        assert_eq!(
+            events.package_before,
+            Some(PackageState::UninstalledForUser)
+        );
+        assert_eq!(events.package_after, Some(PackageState::Active));
+        assert_eq!(events.action.as_deref(), Some("restore_existing"));
+    }
+
+    #[test]
+    fn guarded_restore_failure_injections_leave_an_uncertain_journal() {
+        for response in [
+            json!({"result": "timeout"}),
+            json!({"result": "truncated"}),
+            json!({"result": "failure", "status": 1, "message": "boom"}),
+        ] {
+            let dir = TempDir::new();
+            let lock = dir.path().join("apply.lock");
+            let journal = dir.path().join("journal.json");
+            let plan = plan(&["com.example.ok"]);
+            let current = identity();
+            let mut script = guarded_script("com.example.ok", response.clone(), &[]);
+            let report = execute_guarded(
+                RestoreRunRequest {
+                    plan: &plan,
+                    lock_path: &lock,
+                    journal_path: &journal,
+                    identity: &current,
+                    catalogue_revision: "rev",
+                    catalogue_sha256: "rev-sha",
+                    backup_path: "backup.json",
+                    backup_sha256: None,
+                    reconcile: None,
+                },
+                &mut script,
+            )
+            .unwrap();
+            assert!(
+                matches!(report.journal_final(), JournalState::Uncertain { .. }),
+                "{response}: {:?}",
+                report.journal_final()
+            );
+            let mut next = guarded_script("com.example.ok", json!({"result": "success"}), &[]);
+            assert!(
+                matches!(
+                    execute_guarded(
+                        RestoreRunRequest {
+                            plan: &plan,
+                            lock_path: &lock,
+                            journal_path: &journal,
+                            identity: &current,
+                            catalogue_revision: "rev",
+                            catalogue_sha256: "rev-sha",
+                            backup_path: "backup.json",
+                            backup_sha256: None,
+                            reconcile: None,
+                        },
+                        &mut next
+                    ),
+                    Err(ApplyError::JournalBlocked { .. })
+                ),
+                "{response} did not block the next run"
+            );
+        }
+    }
+
+    #[test]
+    fn guarded_restore_refuses_an_already_active_package() {
+        let dir = TempDir::new();
+        let lock = dir.path().join("apply.lock");
+        let journal = dir.path().join("journal.json");
+        let plan = plan(&["com.example.ok"]);
+        let mut script = guarded_script(
+            "com.example.ok",
+            json!({"result": "success"}),
+            &["com.example.ok"],
+        );
+        let error = execute_guarded(
+            RestoreRunRequest {
+                plan: &plan,
+                lock_path: &lock,
+                journal_path: &journal,
+                identity: &identity(),
+                catalogue_revision: "rev",
+                catalogue_sha256: "rev-sha",
+                backup_path: "backup.json",
+                backup_sha256: None,
+                reconcile: None,
+            },
+            &mut script,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            ApplyError::OperationNoLongerSelectable { .. }
+        ));
+        assert!(!journal.exists());
     }
 
     #[test]

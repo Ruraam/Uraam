@@ -28,6 +28,7 @@ use uraam_api::restore::{
 use uraam_api::session::ActiveTransport;
 use uraam_api::transport::{DeviceProperty, PackageListMode, Session};
 
+use uraam_api::catalogue_source::CatalogueSource;
 use uraam_core::catalogue::Catalogue;
 use uraam_core::inventory::InstalledPackages;
 use uraam_core::protection::Protection;
@@ -57,6 +58,7 @@ struct Options {
     adb: bool,
     catalogue: Option<String>,
     manifest: Option<String>,
+    allow_unpinned: Option<String>,
 }
 
 fn main() -> ExitCode {
@@ -93,6 +95,7 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
         adb: false,
         catalogue: None,
         manifest: None,
+        allow_unpinned: None,
     };
     let mut index = 0;
     while index < args.len() {
@@ -107,6 +110,10 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
             "--fixture" => options.fixture = Some(next_value(args, &mut index, "--fixture")?),
             "--catalogue" => options.catalogue = Some(next_value(args, &mut index, "--catalogue")?),
             "--manifest" => options.manifest = Some(next_value(args, &mut index, "--manifest")?),
+            "--allow-unpinned-catalogue" => {
+                options.allow_unpinned =
+                    Some(next_value(args, &mut index, "--allow-unpinned-catalogue")?)
+            }
             "--adb" => options.adb = true,
             "--allow-legacy" => options.allow_legacy = true,
             other if other.starts_with("--") => {
@@ -180,9 +187,13 @@ fn run(options: &Options) -> Result<(i32, Value), Failure> {
                     .unwrap_or(Path::new("."))
                     .join("source.json")
             });
-        let catalogue = Catalogue::load(Path::new(catalogue_path), &manifest).map_err(|error| {
-            Failure::new(EXIT_DEVICE, format!("cannot load catalogue: {error}"))
-        })?;
+        let source = CatalogueSource::load(
+            Path::new(catalogue_path),
+            &manifest,
+            options.allow_unpinned.as_deref(),
+        )
+        .map_err(|error| Failure::new(EXIT_DEVICE, format!("cannot load catalogue: {error}")))?;
+        let catalogue = source.catalogue();
         let plan_identity = PlanIdentity::from_parts(backend, &identity);
 
         match options.mode.as_str() {
@@ -192,14 +203,14 @@ fn run(options: &Options) -> Result<(i32, Value), Failure> {
                 &plan_identity,
                 &all,
                 &active_packages,
-                &catalogue,
+                catalogue,
             ),
             "plan" => plan(
                 options,
                 &plan_identity,
                 &all,
                 &active_packages,
-                &catalogue,
+                catalogue,
                 false,
             ),
             "simulate" => plan(
@@ -207,7 +218,7 @@ fn run(options: &Options) -> Result<(i32, Value), Failure> {
                 &plan_identity,
                 &all,
                 &active_packages,
-                &catalogue,
+                catalogue,
                 true,
             ),
             _ => unreachable!("validated"),

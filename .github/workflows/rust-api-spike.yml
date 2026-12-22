@@ -43,13 +43,15 @@ jobs:
         run: cargo test --locked --manifest-path spike/rust-core/Cargo.toml
 
       - name: API tests
-        run: cargo test --locked --manifest-path spike/rust-api/Cargo.toml
+        run: |
+          cargo test --locked --manifest-path spike/rust-api/Cargo.toml
+          cargo test --locked --features simulation --manifest-path spike/rust-api/Cargo.toml
 
       - name: Production build has no simulation surface
         run: |
-          cargo test --locked --no-default-features --manifest-path spike/rust-api/Cargo.toml
-          cargo clippy --locked --no-default-features --manifest-path spike/rust-api/Cargo.toml --all-targets -- -D warnings
-          cargo build --locked --no-default-features --manifest-path spike/rust-api/Cargo.toml --bins
+          cargo test --locked --manifest-path spike/rust-api/Cargo.toml
+          cargo clippy --locked --manifest-path spike/rust-api/Cargo.toml --all-targets -- -D warnings
+          cargo build --locked --manifest-path spike/rust-api/Cargo.toml --bins
           API=spike/rust-api/target/debug/uraam-api-rs
           cat > /tmp/uraam-prod-fixture.json <<'EOF'
           {"engine_version":"5.3.0","backend":{"type":"ADB","serial":"TEST-SERIAL","available":true},"responses":{}}
@@ -69,12 +71,13 @@ jobs:
         run: |
           cargo clippy --locked --manifest-path spike/rust-core/Cargo.toml --all-targets -- -D warnings
           cargo clippy --locked --manifest-path spike/rust-api/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --locked --features simulation --manifest-path spike/rust-api/Cargo.toml --all-targets -- -D warnings
 
       - name: Bash API differential
         # SHIZUKU scenarios need setpriv to a non-root uid and run locally
         # (URAAM_SHIZUKU_ORACLE), not on this runner.
         run: |
-          cargo build --release --locked --manifest-path spike/rust-api/Cargo.toml
+          cargo build --release --locked --features simulation --manifest-path spike/rust-api/Cargo.toml
           python3 spike/rust-api/differential/api_diff.py
           python3 spike/rust-api/differential/plan_diff.py
           python3 spike/rust-api/differential/backup_diff.py

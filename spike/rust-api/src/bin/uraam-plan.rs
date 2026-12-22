@@ -17,6 +17,7 @@ use uraam_api::plan::{Plan, PlanAction, PlanIdentity, PlanInputs, PlanSnapshot, 
 use uraam_api::session::ActiveTransport;
 use uraam_api::transport::Session;
 
+use uraam_api::catalogue_source::CatalogueSource;
 use uraam_core::catalogue::Catalogue;
 use uraam_core::profile_loader::load_profile_packages;
 use uraam_core::protection::Protection;
@@ -27,6 +28,7 @@ struct Options {
     profile: Option<String>,
     catalogue: Option<String>,
     manifest: Option<String>,
+    allow_unpinned: Option<String>,
     fixture: Option<String>,
     adb: bool,
     action: String,
@@ -72,10 +74,15 @@ fn main() -> ExitCode {
                 .unwrap_or(Path::new("."))
                 .join("source.json")
         });
-    let catalogue = match Catalogue::load(&catalogue_path, &manifest) {
-        Ok(catalogue) => catalogue,
-        Err(error) => return fail(EXIT_DEVICE, &format!("cannot load catalogue: {error}")),
+    let source = match CatalogueSource::load(
+        &catalogue_path,
+        &manifest,
+        options.allow_unpinned.as_deref(),
+    ) {
+        Ok(source) => source,
+        Err(error) => return fail(EXIT_DEVICE, &error.to_string()),
     };
+    let catalogue = source.catalogue();
 
     let plan_identity = PlanIdentity::from_parts(backend, &identity);
 
@@ -85,9 +92,16 @@ fn main() -> ExitCode {
             plan_identity,
             &inventory,
             catalogue.revision(),
+            source.sha256(),
         )
     } else {
-        build_plan(&options, plan_identity, &inventory, &catalogue)
+        build_plan(
+            &options,
+            plan_identity,
+            &inventory,
+            catalogue,
+            source.sha256(),
+        )
     };
 
     let result = match result {
@@ -116,6 +130,7 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
         profile: None,
         catalogue: None,
         manifest: None,
+        allow_unpinned: None,
         fixture: None,
         adb: false,
         action: "uninstall".to_owned(),
@@ -129,6 +144,10 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
             "--profile" => options.profile = Some(next_value(args, &mut index, "--profile")?),
             "--catalogue" => options.catalogue = Some(next_value(args, &mut index, "--catalogue")?),
             "--manifest" => options.manifest = Some(next_value(args, &mut index, "--manifest")?),
+            "--allow-unpinned-catalogue" => {
+                options.allow_unpinned =
+                    Some(next_value(args, &mut index, "--allow-unpinned-catalogue")?)
+            }
             "--fixture" => options.fixture = Some(next_value(args, &mut index, "--fixture")?),
             "--selection" => options.selection = Some(next_value(args, &mut index, "--selection")?),
             "--action" => options.action = next_value(args, &mut index, "--action")?,
@@ -165,6 +184,7 @@ fn build_plan(
     identity: PlanIdentity,
     inventory: &uraam_core::inventory::InstalledPackages,
     catalogue: &Catalogue,
+    catalogue_sha256: &str,
 ) -> Result<Value, Failure> {
     let profile = options.profile.as_deref().expect("checked");
     let packages = load_profile_packages(Path::new(profile))
@@ -175,6 +195,7 @@ fn build_plan(
         packages: &packages,
         installed: inventory,
         catalogue,
+        catalogue_sha256,
         protection: Protection::URAAM,
         action,
         selection: options.selection.as_deref(),
@@ -189,6 +210,7 @@ fn check_saved_plan(
     identity: PlanIdentity,
     inventory: &uraam_core::inventory::InstalledPackages,
     catalogue_revision: &str,
+    catalogue_sha256: &str,
 ) -> Result<Value, Failure> {
     let metadata = std::fs::metadata(path)
         .map_err(|error| failure(EXIT_DEVICE, format!("cannot read saved plan: {error}")))?;
@@ -201,7 +223,7 @@ fn check_saved_plan(
         .map_err(|error| failure(EXIT_DEVICE, format!("invalid saved plan JSON: {error}")))?;
     let saved =
         PlanSnapshot::from_json(&value).map_err(|error| failure(EXIT_DEVICE, error.to_string()))?;
-    let current = current_snapshot(identity, inventory, catalogue_revision);
+    let current = current_snapshot(identity, inventory, catalogue_revision, catalogue_sha256);
     let state = saved.check(&current);
     Ok(state.to_json())
 }
