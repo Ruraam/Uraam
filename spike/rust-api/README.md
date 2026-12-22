@@ -335,6 +335,80 @@ Timing (median): backup creation on the real device 1 666.12 ms total,
 (SHA-256 identical); the ephemeral transfer was removed and its absence
 verified.
 
+## Apply simulation (step 7)
+
+`uraam-apply` simulates an apply over a saved plan and backup. No device is
+mutated.
+
+**DeviceCommand widening.** Exactly one mutating variant was added:
+`DeviceCommand::Apply(RevalidatedOperation)`. `RevalidatedOperation` has
+private fields and is only created by the apply engine after revalidation
+under the lock; a `compile_fail` doctest proves it cannot be built by hand.
+`DeviceCommand::as_read()` returns `None` for it, and the real ADB transport
+only ever handles the read side (it has no `ApplyTransport` implementation).
+The closed read enum is unchanged. There is no `Shell(String)` and no second
+mutating variant.
+
+**Chain.** Exclusive advisory lock (`File::try_lock`) → device state is
+refreshed *after* the lock → plan snapshot and backup are revalidated against
+that state → every operation is re-classified (protection, risk, installed) →
+exact `APPLY N` confirmation (anything else cancels without effect) → for each
+operation: write `started` journal (0600, fsynced, directory synced) →
+scripted apply response → on success re-read the active inventory and require
+the package to be gone → `cleared`, or `uncertain` and stop. Timeout,
+disconnection, truncation or state mismatch stop the batch with no retry; the
+report lists every package as `APPLIED`, `UNCERTAIN` or `NOT_ATTEMPTED`.
+
+**Journal recovery.** A pre-existing `started`/`uncertain` journal blocks a new
+apply. `--reconcile <package>` acknowledges it only when the package matches;
+a mismatched acknowledgement is refused. An unreadable or unknown journal is
+treated as uncertain, never as absent.
+
+**Backup prerequisite.** Apply refuses a legacy-unverified backup and a backup
+that is stale against the current identity/inventory/catalogue.
+
+Differential against the real Bash apply driven through a mock device
+(`apply_diff.py`): **5/5 scenarios identical** (attempted sequence, final
+journal): success, failure on first, timeout on first, wrong confirmation and
+garbage confirmation.
+
+`uraam-apply` sizes:
+
+| Target | Unstripped | Stripped |
+|---|---:|---:|
+| aarch64 glibc | 5 366 760 B | **856 832 B** |
+| x86_64 glibc | 5 250 856 B | **926 616 B** |
+| aarch64 Bionic dynamic | 5 312 264 B | **828 784 B** |
+
+Timing (median): apply chain on the real device 2 645.52 ms total, 2 408.77 ms
+ADB transport, 236.74 ms outside (11 runs); fixture-driven chain 166.20 ms (50
+runs, no transport). Termux Bionic smoke of `uraam-apply` (828 784 B stripped)
+matches glibc on the report (SHA-256 identical, 2 applied); transfer removed.
+
+### Audit points from step 6
+
+1. **Restore policy**: documented per category in `restore.rs` and above. The
+   conservative default is kept; a differentiated policy needs Rom's decision.
+2. **Integrity is not authenticity**: the code, the backup field
+   (`semantics: content_checksum_not_authenticity`), the CLI output and this
+   document say SHA-256 checksum, not a signature.
+3. **Atomic write**: the directory is fsynced after the rename; the
+   no-overwrite property is documented as advisory-lock cooperative; an
+   orphan `.<name>.tmp.<pid>` is ignored by readers and safe to delete.
+4. **Debt**: named resolution below.
+5. **Post-operation verification**: after every simulated success the active
+   inventory is re-read; a mismatch becomes `UNCERTAIN/STATE_MISMATCH` and
+   stops the batch.
+
+### Debt with named resolution
+
+| Debt | State | Resolution step |
+|---|---|---|
+| A descendant holding stdout delays the reader after kill | Deadline still holds; reader detached | Revisit with the API server hardening (step 8 integration) |
+| `ENGINE_VERSION` vs `URAAM_VERSION` | Duplicated constant | Packaging (step 8) injects the version |
+| Digit-leading segment grammar difference | Reserved | Separate PR after Rom's decision |
+| `Safe-TCL-AndroidTV.json` empty apps | Reserved | Separate profile PR after Rom's decision |
+
 ## Known limits
 
 - Real ADB is covered; **Shizuku and root are not**. A real `rish`/`su` path
@@ -376,6 +450,14 @@ verified.
   and the serial is never logged or reported.
 - `created_at` is UTC while Bash uses local time; `version` says 5.3.0 while
   Bash still writes 4.4.6. Both are metadata that Bash does not parse.
+- Real apply is not implemented: the ADB transport refuses the apply variant
+  and only the scripted transport answers it. Effective apply needs a
+  separate Go.
+- Post-operation verification reads the active inventory only; it cannot
+  detect a package that is active again under another user or a partially
+  changed system state.
+- The journal recovery path is exercised in Rust tests, not against a real
+  interrupted device operation.
 - CI: `.github/workflows/rust-api-spike.yml` runs the glibc tests and the
   fixture differentials on ubuntu-latest; the real-device differentials and
   the SHIZUKU scenarios run locally.

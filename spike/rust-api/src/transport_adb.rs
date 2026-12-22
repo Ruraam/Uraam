@@ -19,7 +19,9 @@ use std::time::{Duration, Instant};
 
 use crate::contract::ENGINE_VERSION;
 use crate::limits::{CommandOutput, Limits, limit_or_default};
-use crate::transport::{Backend, DeviceCommand, Transport, TransportError, TransportKind};
+use crate::transport::{
+    Backend, DeviceCommand, ReadCommand, Transport, TransportError, TransportKind,
+};
 
 /// The one program this crate can execute.
 const ADB: &str = "adb";
@@ -97,12 +99,12 @@ impl AdbTransport {
         self.transport_time.get()
     }
 
-    fn byte_limit(&self, command: &DeviceCommand) -> usize {
+    fn byte_limit(&self, command: &ReadCommand) -> usize {
         match command {
-            DeviceCommand::GetProp(_) => GETPROP_BYTES,
-            DeviceCommand::ListPackages(_) => self.limits.inventory,
-            DeviceCommand::PackagePaths(_) => self.limits.paths,
-            DeviceCommand::PackageDump(_) => self.limits.dumpsys,
+            ReadCommand::GetProp(_) => GETPROP_BYTES,
+            ReadCommand::ListPackages(_) => self.limits.inventory,
+            ReadCommand::PackagePaths(_) => self.limits.paths,
+            ReadCommand::PackageDump(_) => self.limits.dumpsys,
         }
     }
 }
@@ -117,10 +119,15 @@ impl Transport for AdbTransport {
     }
 
     fn run(&self, command: &DeviceCommand) -> Result<CommandOutput, TransportError> {
+        // The real transport has no apply path: only the closed read set can
+        // reach the process runner.
+        let Some(read) = command.as_read() else {
+            return Err(TransportError::Unavailable);
+        };
         let mut args = vec!["-s".to_owned(), self.serial.clone(), "shell".to_owned()];
-        args.extend(command.shell_argv());
+        args.extend(read.shell_argv());
         let start = Instant::now();
-        let result = run_bounded(&args, self.timeout, self.byte_limit(command));
+        let result = run_bounded(&args, self.timeout, self.byte_limit(read));
         self.transport_time
             .set(self.transport_time.get() + start.elapsed());
         result
