@@ -123,6 +123,10 @@ MOCK_ADB = r'''#!/usr/bin/env python3
 import json, os, sys
 fixture = json.load(open(os.environ["MOCK_FIXTURE"], encoding="utf-8"))
 args = sys.argv[1:]
+log = os.environ.get("MOCK_LOG")
+if log:
+    with open(log, "a", encoding="utf-8") as handle:
+        handle.write(" ".join(args) + "\n")
 def emit(text):
     sys.stdout.write(text)
 if args == ["devices"]:

@@ -102,6 +102,16 @@ impl RestorePlan {
     ///
     /// A stale or legacy backup is refused unless `allow_legacy` is set (and
     /// legacy backups can never be proven fresh).
+    ///
+    /// Policy, deliberately conservative: a package is refused when it is a
+    /// single segment (not an app), protected (system identity), labelled
+    /// Unsafe (re-enabling a package Android flags as harmful), unknown or
+    /// absent from the catalogue (safety cannot be proven), already present
+    /// (nothing to do) or absent from the device (`install-existing` cannot
+    /// help). Only present-but-inactive packages with a safe known label are
+    /// restorable. Restoring is not the same risk as uninstalling, but there
+    /// is no better pinned label today; a differentiated policy needs Rom's
+    /// decision and no relaxation is made unilaterally.
     pub fn build(
         backup: &Backup,
         identity: &PlanIdentity,

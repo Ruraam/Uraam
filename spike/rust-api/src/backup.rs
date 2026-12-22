@@ -6,6 +6,10 @@
 //! backward compatible: Rust adds a schema marker, the full device identity,
 //! the exact inventory, the catalogue revision and a SHA-256 content hash.
 //!
+//! The hash is a content checksum, not a signature: it is stored in the same
+//! document, so anyone who alters the file can recompute it. It detects
+//! corruption and truncation, not authenticity.
+//!
 //! A Bash-produced backup has no identity or hash. It is read as
 //! [`IntegrityState::LegacyUnverified`] and cannot be proven fresh; a restore
 //! plan from it needs an explicit opt-in. A Rust-produced backup is verified
@@ -153,7 +157,11 @@ impl Backup {
         );
         map.insert(
             "integrity".to_owned(),
-            json!({"algorithm": "sha256", "value": digest}),
+            json!({
+                "algorithm": "sha256",
+                "value": digest,
+                "semantics": "content_checksum_not_authenticity"
+            }),
         );
         let document = Value::Object(map);
         BackupOutcome::Created(Box::new(Self {
@@ -340,11 +348,16 @@ impl Backup {
 
     /// Atomic local write under an advisory lock. Refuses to overwrite an
     /// existing file: a temporary `0600` file is renamed into place only after
-    /// checking the target under the lock.
+    /// checking the target under the lock, and the directory is synced.
     ///
-    /// A hard link was tried first, but Termux's app domain denies it; the
-    /// lock + rename keeps the no-overwrite property for cooperating writers
-    /// without a filesystem-specific trick.
+    /// The no-overwrite property holds for writers that cooperate on the
+    /// `.uraam-backup.lock` advisory lock; a non-cooperating writer can still
+    /// race the check/rename window. A hard link was tried first, but
+    /// Termux's app domain denies it.
+    ///
+    /// An interrupted write can leave a hidden `.<name>.tmp.<pid>` file. It is
+    /// not a `*.json` backup, so readers ignore it; it is safe to delete. The
+    /// error path removes it, but a crash cannot.
     pub fn write_atomic(&self, path: &Path) -> Result<(), BackupError> {
         let parent = match path.parent() {
             Some(parent) if !parent.as_os_str().is_empty() => parent,
@@ -388,6 +401,12 @@ impl Backup {
             let _ = fs::remove_file(&temporary);
             return Err(BackupError::Io(error));
         }
+        // Durability: the rename is visible, make it survive a crash.
+        let directory = OpenOptions::new()
+            .read(true)
+            .open(parent)
+            .map_err(BackupError::Io)?;
+        directory.sync_all().map_err(BackupError::Io)?;
         Ok(())
     }
 }

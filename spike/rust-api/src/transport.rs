@@ -151,29 +151,25 @@ impl PackageListMode {
     }
 }
 
-/// The closed whitelist of device commands the API can issue.
-///
-/// Every variant is read-only. There is deliberately no `Shell(String)`,
-/// `Uninstall`, `Disable`, `Install` or `Clear` variant, so a mutating command
-/// cannot be expressed at all.
+/// The closed whitelist of read-only device commands.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum DeviceCommand {
+pub enum ReadCommand {
     GetProp(DeviceProperty),
     ListPackages(PackageListMode),
     PackagePaths(PackageId),
     PackageDump(PackageId),
 }
 
-impl DeviceCommand {
+impl ReadCommand {
     /// Key used by the fixture format and by the Bash mock transport.
     pub fn fixture_key(&self) -> String {
         match self {
-            DeviceCommand::GetProp(property) => format!("getprop {}", property.key()),
-            DeviceCommand::ListPackages(mode) => mode.fixture_key().to_owned(),
-            DeviceCommand::PackagePaths(package) => {
+            ReadCommand::GetProp(property) => format!("getprop {}", property.key()),
+            ReadCommand::ListPackages(mode) => mode.fixture_key().to_owned(),
+            ReadCommand::PackagePaths(package) => {
                 format!("pm path --user 0 {package}")
             }
-            DeviceCommand::PackageDump(package) => format!("dumpsys package {package}"),
+            ReadCommand::PackageDump(package) => format!("dumpsys package {package}"),
         }
     }
 
@@ -182,34 +178,34 @@ impl DeviceCommand {
     /// Every element is either a constant or a grammar-validated package id.
     pub fn shell_argv(&self) -> Vec<String> {
         match self {
-            DeviceCommand::GetProp(property) => {
+            ReadCommand::GetProp(property) => {
                 vec!["getprop".to_owned(), property.key().to_owned()]
             }
-            DeviceCommand::ListPackages(PackageListMode::All) => {
+            ReadCommand::ListPackages(PackageListMode::All) => {
                 vec!["pm", "list", "packages", "--user", "0"]
                     .into_iter()
                     .map(str::to_owned)
                     .collect()
             }
-            DeviceCommand::ListPackages(PackageListMode::AllIncludingUninstalled) => {
+            ReadCommand::ListPackages(PackageListMode::AllIncludingUninstalled) => {
                 vec!["pm", "list", "packages", "-u", "--user", "0"]
                     .into_iter()
                     .map(str::to_owned)
                     .collect()
             }
-            DeviceCommand::ListPackages(PackageListMode::System) => {
+            ReadCommand::ListPackages(PackageListMode::System) => {
                 vec!["pm", "list", "packages", "-s", "--user", "0"]
                     .into_iter()
                     .map(str::to_owned)
                     .collect()
             }
-            DeviceCommand::ListPackages(PackageListMode::User) => {
+            ReadCommand::ListPackages(PackageListMode::User) => {
                 vec!["pm", "list", "packages", "-3", "--user", "0"]
                     .into_iter()
                     .map(str::to_owned)
                     .collect()
             }
-            DeviceCommand::PackagePaths(package) => {
+            ReadCommand::PackagePaths(package) => {
                 vec![
                     "pm".to_owned(),
                     "path".to_owned(),
@@ -218,12 +214,59 @@ impl DeviceCommand {
                     package.as_str().to_owned(),
                 ]
             }
-            DeviceCommand::PackageDump(package) => vec![
+            ReadCommand::PackageDump(package) => vec![
                 "dumpsys".to_owned(),
                 "package".to_owned(),
                 package.as_str().to_owned(),
             ],
         }
+    }
+}
+
+/// Everything the engine can ask a transport to do.
+///
+/// The read variants are the whole step-4 surface. The single mutating variant
+/// carries a [`crate::apply::RevalidatedOperation`], a token with private
+/// fields that only the apply engine can create after revalidation under the
+/// lock. There is no `Shell(String)`, no free-form argument and no second
+/// mutating variant.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DeviceCommand {
+    Read(ReadCommand),
+    Apply(crate::apply::RevalidatedOperation),
+}
+
+impl DeviceCommand {
+    pub fn getprop(property: DeviceProperty) -> Self {
+        Self::Read(ReadCommand::GetProp(property))
+    }
+
+    pub fn list_packages(mode: PackageListMode) -> Self {
+        Self::Read(ReadCommand::ListPackages(mode))
+    }
+
+    pub fn package_paths(package: PackageId) -> Self {
+        Self::Read(ReadCommand::PackagePaths(package))
+    }
+
+    pub fn package_dump(package: PackageId) -> Self {
+        Self::Read(ReadCommand::PackageDump(package))
+    }
+
+    /// The read command, if this is not an apply.
+    pub fn as_read(&self) -> Option<&ReadCommand> {
+        match self {
+            DeviceCommand::Read(command) => Some(command),
+            DeviceCommand::Apply(_) => None,
+        }
+    }
+
+    pub fn fixture_key(&self) -> Option<String> {
+        self.as_read().map(ReadCommand::fixture_key)
+    }
+
+    pub fn shell_argv(&self) -> Option<Vec<String>> {
+        self.as_read().map(ReadCommand::shell_argv)
     }
 }
 
@@ -286,7 +329,7 @@ impl<'a> Session<'a> {
 
     /// `$(getprop <property>)` with an identity consistency check.
     pub fn getprop(&self, property: DeviceProperty) -> String {
-        match self.transport.run(&DeviceCommand::GetProp(property)) {
+        match self.transport.run(&DeviceCommand::getprop(property)) {
             Ok(output) => {
                 let value = command_substitution(&output.stdout);
                 let mut seen = self.seen.borrow_mut();
@@ -351,13 +394,13 @@ mod tests {
     fn every_device_command_is_read_only_and_built_from_constants_or_validated_ids() {
         let package = PackageId::parse_api("com.example.app").unwrap();
         let commands = [
-            DeviceCommand::GetProp(DeviceProperty::Model),
-            DeviceCommand::ListPackages(PackageListMode::All),
-            DeviceCommand::ListPackages(PackageListMode::AllIncludingUninstalled),
-            DeviceCommand::ListPackages(PackageListMode::System),
-            DeviceCommand::ListPackages(PackageListMode::User),
-            DeviceCommand::PackagePaths(package.clone()),
-            DeviceCommand::PackageDump(package),
+            ReadCommand::GetProp(DeviceProperty::Model),
+            ReadCommand::ListPackages(PackageListMode::All),
+            ReadCommand::ListPackages(PackageListMode::AllIncludingUninstalled),
+            ReadCommand::ListPackages(PackageListMode::System),
+            ReadCommand::ListPackages(PackageListMode::User),
+            ReadCommand::PackagePaths(package.clone()),
+            ReadCommand::PackageDump(package),
         ];
         for command in commands {
             let argv = command.shell_argv();
@@ -385,7 +428,7 @@ mod tests {
     #[test]
     fn package_id_is_one_argument_and_never_a_shell_word() {
         let package = PackageId::parse_api("com.example.app").unwrap();
-        let argv = DeviceCommand::PackageDump(package).shell_argv();
+        let argv = ReadCommand::PackageDump(package).shell_argv();
         assert_eq!(argv, ["dumpsys", "package", "com.example.app"]);
     }
 }

@@ -59,6 +59,12 @@ impl InstalledPackages {
         self.0.iter()
     }
 
+    /// The same inventory without one package (simulation and journal state).
+    pub fn without(mut self, package: &PackageId) -> Self {
+        self.0.remove(package);
+        self
+    }
+
     pub fn len(&self) -> usize {
         self.0.len()
     }

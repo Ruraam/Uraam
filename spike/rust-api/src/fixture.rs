@@ -176,7 +176,7 @@ impl Fixture {
     /// `$(getprop <prop>)`: status is ignored, trailing newlines are removed
     /// and NUL bytes are dropped like Bash command substitution.
     pub fn getprop(&self, property: DeviceProperty) -> String {
-        match self.run(&DeviceCommand::GetProp(property)) {
+        match self.run(&DeviceCommand::getprop(property)) {
             Ok(output) => command_substitution(&output.stdout),
             Err(_) => String::new(),
         }
@@ -196,7 +196,10 @@ impl Transport for Fixture {
         if !self.latency.is_zero() {
             std::thread::sleep(self.latency);
         }
-        let key = command.fixture_key();
+        let Some(read) = command.as_read() else {
+            return Err(TransportError::Unavailable);
+        };
+        let key = read.fixture_key();
         if let Some(queue) = self.sequences.borrow_mut().get_mut(&key) {
             if queue.len() > 1 {
                 if let Some(response) = queue.pop_front() {
@@ -333,7 +336,7 @@ mod tests {
         assert!(fixture.backend().is_none());
         assert_eq!(
             fixture
-                .run(&DeviceCommand::GetProp(DeviceProperty::Model))
+                .run(&DeviceCommand::getprop(DeviceProperty::Model))
                 .unwrap(),
             CommandOutput {
                 status: 127,
@@ -375,14 +378,14 @@ mod tests {
         }));
         assert_eq!(
             fixture
-                .run(&DeviceCommand::ListPackages(PackageListMode::All))
+                .run(&DeviceCommand::list_packages(PackageListMode::All))
                 .unwrap()
                 .stdout,
             "package:a.b\n"
         );
         assert_eq!(
             fixture
-                .run(&DeviceCommand::PackageDump(
+                .run(&DeviceCommand::package_dump(
                     uraam_core::package::PackageId::parse_api("a.b").unwrap()
                 ))
                 .unwrap(),
@@ -414,7 +417,7 @@ mod tests {
             "responses": {"getprop ro.product.model": {"timeout": true}}
         }));
         assert_eq!(
-            fixture.run(&DeviceCommand::GetProp(DeviceProperty::Model)),
+            fixture.run(&DeviceCommand::getprop(DeviceProperty::Model)),
             Err(TransportError::Timeout)
         );
     }
@@ -428,7 +431,7 @@ mod tests {
         }));
         let start = Instant::now();
         fixture
-            .run(&DeviceCommand::GetProp(DeviceProperty::Model))
+            .run(&DeviceCommand::getprop(DeviceProperty::Model))
             .unwrap();
         assert!(start.elapsed() >= Duration::from_millis(4));
     }

@@ -847,7 +847,7 @@ fn sources_have_no_external_process_or_write_path() {
         let production = text.split("#[cfg(test)]").next().unwrap_or(&text);
         let file_name = file.file_name().and_then(|n| n.to_str());
         let is_adb_transport = file_name == Some("transport_adb.rs");
-        let is_backup_writer = file_name == Some("backup.rs");
+        let is_backup_writer = matches!(file_name, Some("backup.rs" | "apply.rs"));
         for needle in FORBIDDEN {
             if is_adb_transport && PROCESS_TOKENS.contains(needle) {
                 continue;

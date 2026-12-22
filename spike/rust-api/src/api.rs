@@ -187,7 +187,7 @@ pub fn read_package_list(
     limits: &Limits,
 ) -> Result<InstalledPackages, ApiOutput> {
     let raw = match capture(
-        &device_output(session, DeviceCommand::ListPackages(mode)),
+        &device_output(session, DeviceCommand::list_packages(mode)),
         limits.inventory,
     ) {
         Ok(raw) => raw,
@@ -260,7 +260,7 @@ fn best_effort_subset(
     limit: usize,
 ) -> InstalledPackages {
     match capture(
-        &device_output(session, DeviceCommand::ListPackages(mode)),
+        &device_output(session, DeviceCommand::list_packages(mode)),
         limit,
     ) {
         Ok(raw) => InstalledPackages::parse_pm_output(&raw, true).unwrap_or_default(),
@@ -279,7 +279,7 @@ fn package_info(
         .expect("dispatch validated the prefix");
     let package_id = PackageId::parse(package, PackageGrammar::Api).expect("preflight validated");
     let paths_raw = match capture(
-        &device_output(session, DeviceCommand::PackagePaths(package_id.clone())),
+        &device_output(session, DeviceCommand::package_paths(package_id.clone())),
         limits.paths,
     ) {
         Ok(raw) => raw,
@@ -292,7 +292,7 @@ fn package_info(
 
     let mut metadata_limited = false;
     let dump = match capture(
-        &device_output(session, DeviceCommand::PackageDump(package_id)),
+        &device_output(session, DeviceCommand::package_dump(package_id)),
         limits.dumpsys,
     ) {
         Ok(raw) => raw,
