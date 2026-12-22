@@ -962,6 +962,43 @@ fn the_catalogue_is_selected_only_by_an_explicit_path() {
 }
 
 #[test]
+fn mutation_transports_are_adb_only() {
+    // Shizuku and root are prepared for the mock/read-only API differential,
+    // but no mutating transport is activated for them: a real one needs a
+    // separate validation and Rom's authorization.
+    let source_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut implementations = Vec::new();
+    for file in rust_files(&source_dir) {
+        let text = fs::read_to_string(&file).expect("read source");
+        let production = text.split("#[cfg(test)]").next().unwrap_or(&text);
+        for line in production.lines() {
+            let line = line.trim();
+            for trait_name in ["ApplyTransport for ", "RestoreTransport for "] {
+                if let Some(rest) = line.strip_prefix("impl ")
+                    && let Some(index) = rest.find(trait_name)
+                {
+                    let target = rest[index + trait_name.len()..]
+                        .split([' ', '<'])
+                        .next()
+                        .unwrap_or("");
+                    implementations.push(format!("{trait_name}{target}"));
+                }
+            }
+        }
+    }
+    implementations.sort();
+    assert_eq!(
+        implementations,
+        [
+            "ApplyTransport for AdbApplyTransport",
+            "ApplyTransport for SimulatedApplyTransport",
+            "RestoreTransport for AdbRestoreTransport",
+            "RestoreTransport for RestoreScript",
+        ]
+    );
+}
+
+#[test]
 fn the_shipped_catalogue_is_pinned_to_its_manifest_hash() {
     use uraam_api::catalogue_source::CatalogueSource;
 
