@@ -293,12 +293,17 @@ def test_natural_leader_exit_kills_descendant_process_group() -> None:
             "time.sleep(1.0); "
             f"pathlib.Path({str(late_path)!r}).write_text('late')"
         )
+        # Bounded wait, not a fixed sleep: under CPU contention the
+        # descendant can take longer than 0.1 s to start, and a fixed
+        # assertion made this smoke test intermittent.
         leader_code = (
             "import pathlib,subprocess,sys,time; "
             f"subprocess.Popen([sys.executable,'-c',{child_code!r}], "
             "stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL); "
-            "time.sleep(0.1); "
-            f"assert pathlib.Path({str(ready_path)!r}).exists(); "
+            f"ready=pathlib.Path({str(ready_path)!r}); "
+            "deadline=time.time()+5\n"
+            "while not ready.exists() and time.time()<deadline: time.sleep(0.01)\n"
+            "assert ready.exists(), 'descendant never started'; "
             "print('LEADER_DONE',flush=True)"
         )
         process = subprocess.Popen(

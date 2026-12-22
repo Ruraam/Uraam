@@ -43,3 +43,22 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html) wh
 ## Release history
 
 No versioned release entries have been published in this changelog yet.
+
+## [5.4.0] - 2026-12-22
+
+### Added
+- Experimental Rust engine, opt-in and reversible (`URAAM_API_ENGINE=rust`), alongside the default Bash engine: read-only JSON API, plan, backup and guarded apply/restore sharing one lock and one durable journal.
+- GTK4 frontend can use the Rust bridge read-only and shows which engine answered; Bash remains the default.
+- Catalogue identity policy: `--catalogue` is the only selector; a manifest-pinned hash is verified and an unpinned catalogue needs its exact SHA-256 approval.
+- Conditional-reversibility policy in both engines: `guaranteed` keeps the ordinary confirmation, `conditional` requires a named warning and `APPLY N CONDITIONAL`, `unavailable` is refused.
+- `device_mutation` (confirmed / potential / uncertain / none) replaces the single boolean in reports.
+- Hybrid packaging: stripped Rust payload beside the Bash engine, SHA-256 sums, launcher with architecture/libc detection, local offline install/verify/rollback.
+
+### Fixed
+- Restore and APK installer now share the apply lock and refuse a pending operation journal.
+- Restore refuses a package whose APK code is gone (`APK_MISSING`) instead of sending a command that must fail.
+
+### Notes
+- `guaranteed` names APK code persistence, not restore success and not application-data recovery.
+- Shizuku and root remain served by the Bash engine.
+

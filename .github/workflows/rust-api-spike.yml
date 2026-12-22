@@ -1,0 +1,90 @@
+name: URAAM Rust API spike
+
+on:
+  push:
+    paths:
+      - "spike/rust-api/**"
+      - "spike/rust-core/**"
+      - ".github/workflows/rust-api-spike.yml"
+  pull_request:
+    paths:
+      - "spike/rust-api/**"
+      - "spike/rust-core/**"
+      - ".github/workflows/rust-api-spike.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rust-api:
+    name: Rust tests and Bash differential (read-only, fixtures)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.x"
+
+      - name: Install jq
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes jq
+
+      - name: Toolchain
+        run: |
+          rustc --version
+          cargo --version
+
+      - name: Policy-core tests
+        run: cargo test --locked --manifest-path spike/rust-core/Cargo.toml
+
+      - name: API tests
+        run: |
+          cargo test --locked --manifest-path spike/rust-api/Cargo.toml
+          cargo test --locked --features simulation --manifest-path spike/rust-api/Cargo.toml
+
+      - name: Production build has no simulation surface
+        run: |
+          cargo test --locked --manifest-path spike/rust-api/Cargo.toml
+          cargo clippy --locked --manifest-path spike/rust-api/Cargo.toml --all-targets -- -D warnings
+          cargo build --locked --manifest-path spike/rust-api/Cargo.toml --bins
+          API=spike/rust-api/target/debug/uraam-api-rs
+          cat > /tmp/uraam-prod-fixture.json <<'EOF'
+          {"engine_version":"5.3.0","backend":{"type":"ADB","serial":"TEST-SERIAL","available":true},"responses":{}}
+          EOF
+          # An explicit fixture is refused.
+          if "$API" device-info --fixture /tmp/uraam-prod-fixture.json; then
+            echo "a production build accepted --fixture" >&2; exit 1
+          fi
+          # The environment variable has no effect: same output with and without it.
+          without=$("$API" device-info)
+          with=$(URAAM_API_FIXTURE=/tmp/uraam-prod-fixture.json "$API" device-info)
+          if [ "$without" != "$with" ]; then
+            echo "URAAM_API_FIXTURE changed a production build" >&2; exit 1
+          fi
+
+      - name: Packaging engine build and integrity
+        run: |
+          spike/rust-api/packaging/build-engine.sh
+          spike/rust-api/packaging/build-engine.sh --verify
+
+      - name: Clippy
+        run: |
+          cargo clippy --locked --manifest-path spike/rust-core/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path spike/rust-api/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --locked --features simulation --manifest-path spike/rust-api/Cargo.toml --all-targets -- -D warnings
+
+      - name: Bash API differential
+        # SHIZUKU scenarios need setpriv to a non-root uid and run locally
+        # (URAAM_SHIZUKU_ORACLE), not on this runner.
+        run: |
+          cargo build --release --locked --features simulation --manifest-path spike/rust-api/Cargo.toml
+          python3 spike/rust-api/differential/api_diff.py
+          python3 spike/rust-api/differential/plan_diff.py
+          python3 spike/rust-api/differential/backup_diff.py
+          python3 spike/rust-api/differential/apply_diff.py
+          python3 spike/rust-api/differential/crash_diff.py

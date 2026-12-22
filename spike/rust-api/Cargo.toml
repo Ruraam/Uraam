@@ -1,0 +1,40 @@
+[package]
+name = "uraam-api-rs"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "URAAM spike: read-only JSON API over the typed policy core"
+
+[lib]
+name = "uraam_api"
+path = "src/lib.rs"
+
+[features]
+# Simulation is a development and test surface: fixtures and scripted
+# transports. It is opt-in: a standard build is a production build, where no
+# fixture can be selected, by option or by environment variable.
+default = []
+simulation = []
+
+[[bin]]
+name = "uraam-api-rs"
+path = "src/bin/uraam-api-rs.rs"
+
+[dependencies]
+# The policy core is the single home of the fail-closed rules.
+uraam-core = { path = "../rust-core" }
+# JSON is the API's wire format; same pinned version as the core.
+serde_json = "=1.0.157"
+
+[profile.release]
+opt-level = 3
+lto = false
+codegen-units = 16
+panic = "unwind"
+strip = false
+
+# Distribution profile: the same code, stripped of symbols. The packaging
+# script builds with `--profile dist --locked` and records SHA-256 sums.
+[profile.dist]
+inherits = "release"
+strip = "symbols"
