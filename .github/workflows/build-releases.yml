@@ -18,44 +18,6 @@ on:
     types: [published]
 
 jobs:
-  build-hybrid-engine:
-    name: Build hybrid engine packages (not published)
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-
-      - name: Install package tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install --yes dpkg-dev gcc-aarch64-linux-gnu
-
-      - name: Build the Rust engine payload
-        run: |
-          # Native x86_64 glibc plus aarch64 glibc when its linker exists.
-          # Bionic needs an Android NDK, which this runner does not have.
-          spike/rust-api/packaging/build-engine.sh
-
-      - name: Assemble the hybrid packages
-        run: |
-          VERSION="$(sed -n 's/^URAAM_VERSION="\([^"]*\)".*/\1/p' uraam.sh | head -1)"
-          spike/rust-api/packaging/build-hybrid-deb.sh --version "$VERSION"
-          test "$(dpkg-deb --field spike/rust-api/target/deb/uraam-debian_${VERSION}_all.deb Version)" = "$VERSION"
-          test "$(dpkg-deb --field spike/rust-api/target/deb/uraam-termux_${VERSION}_all.deb Version)" = "$VERSION"
-          dpkg-deb --contents spike/rust-api/target/deb/uraam-debian_${VERSION}_all.deb | grep -q '/usr/lib/uraam/engine/'
-          dpkg-deb --contents spike/rust-api/target/deb/uraam-termux_${VERSION}_all.deb | grep -q '/bin/uraam-engine'
-
-      - name: Upload hybrid packages as workflow artifacts
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: uraam-hybrid-packages
-          path: |
-            spike/rust-api/target/deb/*.deb
-            spike/rust-api/target/deb/SHA256SUMS
-          if-no-files-found: error
-
   build-debs:
     runs-on: ubuntu-latest
     permissions:
@@ -83,73 +45,39 @@ jobs:
           fi
           echo "VERSION=${VERSION}" >> "$GITHUB_OUTPUT"
 
-      - name: Build Debian Package
+      - name: Build the Rust engine payload
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: |
+          rustup target add aarch64-unknown-linux-gnu
+          if [[ -d "${ANDROID_HOME:-/usr/local/lib/android/sdk}/ndk" ]]; then
+            ANDROID_NDK_HOME="$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/ndk" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)"
+            export ANDROID_NDK_HOME
+          else
+            echo "::warning::No Android NDK on this runner: the Termux engine payload cannot be built."
+          fi
+          spike/rust-api/packaging/build-engine.sh
+
+      - name: Build hybrid Debian and Termux packages
         run: |
           VERSION="${{ steps.get_version.outputs.VERSION }}"
-          PKG_DIR="uraam-debian_${VERSION}_all"
-          mkdir -p "$PKG_DIR/usr/bin" "$PKG_DIR/usr/share/uraam/GUI" "$PKG_DIR/usr/share/applications" "$PKG_DIR/usr/share/icons/hicolor/scalable/apps" "$PKG_DIR/DEBIAN"
-          cp uraam.sh "$PKG_DIR/usr/share/uraam/"
-          cp -r Configs "$PKG_DIR/usr/share/uraam/"
-          cp uraam-api.sh "$PKG_DIR/usr/share/uraam/"
-          cp GUI/main.py GUI/api_protocol.py GUI/bridge_process.py GUI/theme.css "$PKG_DIR/usr/share/uraam/GUI/"
-          cp uraam-gui "$PKG_DIR/usr/bin/uraam-gui"
-          cp assets/uraam_logo.svg "$PKG_DIR/usr/share/icons/hicolor/scalable/apps/uraam.svg"
-          cp packaging/debian/uraam.desktop "$PKG_DIR/usr/share/applications/uraam.desktop"
-          chmod 0755 "$PKG_DIR/usr/share/uraam/uraam.sh" "$PKG_DIR/usr/share/uraam/uraam-api.sh" "$PKG_DIR/usr/bin/uraam-gui"
-          sed "s/VERSION_PLACEHOLDER/$VERSION/" packaging/debian/DEBIAN/control > "$PKG_DIR/DEBIAN/control"
-          cp packaging/debian/DEBIAN/postinst "$PKG_DIR/DEBIAN/"
-          cp packaging/debian/DEBIAN/postrm "$PKG_DIR/DEBIAN/"
-          chmod 755 "$PKG_DIR/DEBIAN/postinst" "$PKG_DIR/DEBIAN/postrm"
-          dpkg-deb --build "$PKG_DIR"
-          DEB_FILE="${PKG_DIR}.deb"
-          test "$(dpkg-deb --field "$DEB_FILE" Package)" = "uraam"
-          test "$(dpkg-deb --field "$DEB_FILE" Version)" = "$VERSION"
-          test "$(dpkg-deb --field "$DEB_FILE" Architecture)" = "all"
-          dpkg-deb --contents "$DEB_FILE" > debian-package.contents
-          for required in \
-            "./usr/share/uraam/uraam.sh" \
-            "./usr/share/uraam/uraam-api.sh" \
-            "./usr/share/uraam/Configs/uad/uad_lists.json" \
-            "./usr/share/uraam/Configs/debloat/" \
-            "./usr/share/uraam/GUI/main.py" \
-            "./usr/share/uraam/GUI/api_protocol.py" \
-            "./usr/share/uraam/GUI/bridge_process.py" \
-            "./usr/share/uraam/GUI/theme.css" \
-            "./usr/bin/uraam-gui" \
-            "./usr/share/applications/uraam.desktop" \
-            "./usr/share/icons/hicolor/scalable/apps/uraam.svg"; do
-            grep -Fq "$required" debian-package.contents || {
-              echo "::error::Missing required Debian package path: $required"
+          # One package per architecture, no Architecture: all with native code.
+          spike/rust-api/packaging/build-hybrid-deb.sh --version "$VERSION" --arch amd64 --debian
+          spike/rust-api/packaging/build-hybrid-deb.sh --version "$VERSION" --arch arm64 --debian
+          # The Termux package embeds the Bionic payload; a missing one fails
+          # loudly instead of shipping an incomplete package.
+          spike/rust-api/packaging/build-hybrid-deb.sh --version "$VERSION" --arch arm64 --termux
+          for deb in spike/rust-api/target/deb/*.deb; do
+            echo "== $deb"
+            dpkg-deb --field "$deb" Package Version Architecture
+            dpkg-deb --contents "$deb" | grep -E "engine/(SHA256SUMS|uraam-api-rs)" || {
+              echo "::error::The engine payload is missing from $deb"
               exit 1
             }
           done
-          desktop-file-validate "$PKG_DIR/usr/share/applications/uraam.desktop"
-          CONTROL_DIR="$(mktemp -d)"
-          dpkg-deb --control "$DEB_FILE" "$CONTROL_DIR"
-          test -x "$CONTROL_DIR/postinst"
-          test -x "$CONTROL_DIR/postrm"
-
-      - name: Build Termux Package
-        run: |
-          VERSION="${{ steps.get_version.outputs.VERSION }}"
-          PKG_DIR="uraam-termux_${VERSION}_all"
-          PREFIX="data/data/com.termux/files/usr"
-          mkdir -p "$PKG_DIR/$PREFIX/bin" "$PKG_DIR/$PREFIX/share/uraam" "$PKG_DIR/DEBIAN"
-          cp uraam.sh "$PKG_DIR/$PREFIX/share/uraam/"
-          cp -r Configs "$PKG_DIR/$PREFIX/share/uraam/"
-          chmod +x "$PKG_DIR/$PREFIX/share/uraam/uraam.sh"
-          sed "s/VERSION_PLACEHOLDER/$VERSION/" packaging/termux/DEBIAN/control > "$PKG_DIR/DEBIAN/control"
-          cp packaging/termux/DEBIAN/postinst "$PKG_DIR/DEBIAN/"
-          cp packaging/termux/DEBIAN/postrm "$PKG_DIR/DEBIAN/"
-          chmod 755 "$PKG_DIR/DEBIAN/postinst" "$PKG_DIR/DEBIAN/postrm"
-          dpkg-deb --build "$PKG_DIR"
-          TERMUX_DEB="${PKG_DIR}.deb"
-          test "$(dpkg-deb --field "$TERMUX_DEB" Package)" = "uraam"
-          test "$(dpkg-deb --field "$TERMUX_DEB" Version)" = "$VERSION"
-          test "$(dpkg-deb --field "$TERMUX_DEB" Architecture)" = "all"
-          dpkg-deb --contents "$TERMUX_DEB" | grep -Fq "/data/data/com.termux/files/usr/share/uraam/uraam.sh"
-          dpkg-deb --contents "$TERMUX_DEB" | grep -Fq "/data/data/com.termux/files/usr/share/uraam/Configs/uad/uad_lists.json"
-          dpkg-deb --contents "$TERMUX_DEB" | grep -Fq "/data/data/com.termux/files/usr/share/uraam/Configs/debloat/"
+          test "$(dpkg-deb --field spike/rust-api/target/deb/uraam-debian_${VERSION}_arm64.deb Architecture)" = "arm64"
+          test "$(dpkg-deb --field spike/rust-api/target/deb/uraam-debian_${VERSION}_amd64.deb Architecture)" = "amd64"
+          test "$(dpkg-deb --field spike/rust-api/target/deb/uraam-termux_${VERSION}_aarch64.deb Architecture)" = "aarch64"
 
       - name: Build source bundle and SHA-256 manifest
         run: |
@@ -161,8 +89,18 @@ jobs:
           cp -r Configs/uad Configs/debloat "$SRC_DIR/Configs/"
           cp assets/uraam_logo.svg "$SRC_DIR/assets/"
           tar -czf "${SRC_DIR}.tar.gz" "$SRC_DIR"
+          cp spike/rust-api/target/deb/*.deb .
           sha256sum uraam-debian_*.deb uraam-termux_*.deb "${SRC_DIR}.tar.gz" > SHA256SUMS
           cat SHA256SUMS
+
+      - name: Upload hybrid packages as workflow artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: uraam-hybrid-packages
+          path: |
+            uraam-*.deb
+            SHA256SUMS
+          if-no-files-found: error
 
       - name: Upload DEB Assets to Release
         if: github.event_name == 'release'

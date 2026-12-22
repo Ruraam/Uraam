@@ -5,8 +5,13 @@
 # Offline, no GitHub account or token. User data, profiles, backups and logs
 # live outside the package tree and are never touched by install or removal.
 #
-#   build-hybrid-deb.sh [--out DIR] [--version V] [--libc glibc|bionic|both]
+#   build-hybrid-deb.sh [--out DIR] [--version V] [--arch arm64|amd64]
 #                       [--dist ENGINE_DIST] [--debian] [--termux]
+#
+# One package per architecture: a Debian package carries only that
+# architecture's glibc payload, and the Termux package (aarch64 Bionic only)
+# is built for arm64. No package is marked Architecture: all while embedding
+# native binaries.
 set -euo pipefail
 
 HERE="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -14,7 +19,7 @@ CRATE="$(cd -P "$HERE/.." && pwd)"
 REPO="$(cd -P "$CRATE/../.." && pwd)"
 OUT="$CRATE/target/deb"
 VERSION=""
-LIBC=both
+ARCH="$(dpkg --print-architecture)"
 DIST="$CRATE/target/engine-dist"
 BUILD_DEBIAN=1
 BUILD_TERMUX=1
@@ -22,7 +27,7 @@ while (($# > 0)); do
     case "$1" in
         --out) OUT="$2"; shift 2 ;;
         --version) VERSION="$2"; shift 2 ;;
-        --libc) LIBC="$2"; shift 2 ;;
+        --arch) ARCH="$2"; shift 2 ;;
         --dist) DIST="$2"; shift 2 ;;
         --debian) BUILD_TERMUX=0; shift ;;
         --termux) BUILD_DEBIAN=0; shift ;;
@@ -32,14 +37,17 @@ done
 if [[ -z "$VERSION" ]]; then
     VERSION="$(sed -n 's/^URAAM_VERSION="\([^"]*\)".*/\1/p' "$REPO/uraam.sh" | head -1)"
 fi
-ARCH="$(dpkg --print-architecture)"
 PREFIX_TERMUX="data/data/com.termux/files/usr"
+case "$ARCH" in
+    arm64) GLIBC_SUFFIX=aarch64 ;;
+    amd64) GLIBC_SUFFIX=x86_64 ;;
+    *) echo "unsupported architecture: $ARCH" >&2; exit 2 ;;
+esac
 
 engine_files() { # libc
     case "$1" in
-        glibc) printf '%s\n' "$DIST"/*-glibc ;;
-        bionic) printf '%s\n' "$DIST"/*-bionic ;;
-        both) printf '%s\n' "$DIST"/uraam-*-*-* ;;
+        glibc) printf '%s\n' "$DIST"/*-"$GLIBC_SUFFIX"-glibc ;;
+        bionic) printf '%s\n' "$DIST"/*-aarch64-bionic ;;
     esac
 }
 
@@ -56,7 +64,7 @@ install_engine() { # package-root libc prefix
 }
 
 if [[ $BUILD_DEBIAN -eq 1 ]]; then
-    NAME="uraam-debian_${VERSION}_all"
+    NAME="uraam-debian_${VERSION}_${ARCH}"
     ROOT="$OUT/$NAME"
     rm -rf "$ROOT"
     mkdir -p "$ROOT/DEBIAN" "$ROOT/usr/bin" "$ROOT/usr/share/uraam/GUI" \
@@ -72,9 +80,10 @@ if [[ $BUILD_DEBIAN -eq 1 ]]; then
         "$ROOT/usr/share/icons/hicolor/scalable/apps/uraam.svg"
     cp "$REPO/packaging/debian/uraam.desktop" "$ROOT/usr/share/applications/"
     cp "$HERE/uraam-engine" "$ROOT/usr/bin/uraam-engine"
-    install_engine "$ROOT" "$LIBC" "/usr"
-    sed "s/VERSION_PLACEHOLDER/$VERSION/" "$REPO/packaging/debian/DEBIAN/control" \
-        > "$ROOT/DEBIAN/control"
+    install_engine "$ROOT" glibc "/usr"
+    sed -e "s/VERSION_PLACEHOLDER/$VERSION/" \
+        -e "s/^Architecture: all/Architecture: $ARCH/" \
+        "$REPO/packaging/debian/DEBIAN/control" > "$ROOT/DEBIAN/control"
     cp "$REPO/packaging/debian/DEBIAN/postinst" "$REPO/packaging/debian/DEBIAN/postrm" \
         "$ROOT/DEBIAN/"
     chmod 0755 "$ROOT/usr/share/uraam/uraam.sh" "$ROOT/usr/share/uraam/uraam-api.sh" \
@@ -84,8 +93,8 @@ if [[ $BUILD_DEBIAN -eq 1 ]]; then
     dpkg-deb --build --root-owner-group "$ROOT" "$OUT/$NAME.deb"
 fi
 
-if [[ $BUILD_TERMUX -eq 1 ]]; then
-    NAME="uraam-termux_${VERSION}_all"
+if [[ $BUILD_TERMUX -eq 1 && $ARCH == arm64 ]]; then
+    NAME="uraam-termux_${VERSION}_aarch64"
     ROOT="$OUT/$NAME"
     rm -rf "$ROOT"
     mkdir -p "$ROOT/DEBIAN" "$ROOT/$PREFIX_TERMUX/bin" "$ROOT/$PREFIX_TERMUX/share/uraam"
@@ -93,8 +102,9 @@ if [[ $BUILD_TERMUX -eq 1 ]]; then
     cp -r "$REPO/Configs/." "$ROOT/$PREFIX_TERMUX/share/uraam/Configs/"
     install_engine "$ROOT" bionic "/$PREFIX_TERMUX"
     cp "$HERE/uraam-engine" "$ROOT/$PREFIX_TERMUX/bin/uraam-engine"
-    sed "s/VERSION_PLACEHOLDER/$VERSION/" "$REPO/packaging/termux/DEBIAN/control" \
-        > "$ROOT/DEBIAN/control"
+    sed -e "s/VERSION_PLACEHOLDER/$VERSION/" \
+        -e "s/^Architecture: all/Architecture: aarch64/" \
+        "$REPO/packaging/termux/DEBIAN/control" > "$ROOT/DEBIAN/control"
     cp "$REPO/packaging/termux/DEBIAN/postinst" "$REPO/packaging/termux/DEBIAN/postrm" \
         "$ROOT/DEBIAN/"
     chmod 0755 "$ROOT/$PREFIX_TERMUX/share/uraam/uraam.sh" \
