@@ -24,6 +24,7 @@ case "$*" in
     '-s TEST-SERIAL shell pm list packages --user 0')
         printf 'package:com.example.one\npackage:com.example.two\n' ;;
     '-s TEST-SERIAL shell pm install-existing --user 0 '*)
+        [[ "${MOCK_RESTORE_SLEEP:-0}" == "1" ]] && sleep 2
         package="${!#}"
         if [[ "${MOCK_RESTORE_FAIL:-}" == "$package" ]]; then
             printf 'Failure [not installed for 0]\n' >&2
@@ -94,7 +95,10 @@ CURRENT_MODEL="TestPhone"
 APP_DIR="$TMP_DIR/apps"
 BACKUPS_DIR="$TMP_DIR/backups"
 LOGR_DIR="$TMP_DIR/logs"
-mkdir -p "$APP_DIR" "$BACKUPS_DIR" "$LOGR_DIR"
+LOGD_DIR="$TMP_DIR/logs/debloat"
+URAAM_OPERATION_JOURNAL="$LOGD_DIR/active-operation.json"
+URAAM_APPLY_LOCK="$LOGD_DIR/apply.lock"
+mkdir -p "$APP_DIR" "$BACKUPS_DIR" "$LOGR_DIR" "$LOGD_DIR"
 printf 'apk' > "$APP_DIR/fixture.apk"
 cat > "$BACKUPS_DIR/restore.json" <<'JSON'
 {"name":"restore","apps":[{"packageName":"com.example.one"},{"packageName":"com.example.two"}]}
@@ -175,3 +179,66 @@ output="$(uraam_installer <<< $'y\nn' 2>&1)"
 unset MOCK_INSTALL_FAIL
 grep -qF 'INSTALL_FAILED_INVALID_APK' <<< "$output" || fail "APK installer hid the ADB error"
 pass "APK installer reports the known error cause"
+
+# 9. Restore refuses while another mutation holds the shared lock.
+reset_log
+mkdir -p "$LOGD_DIR"
+(
+    exec {holder_fd}>"$URAAM_APPLY_LOCK"
+    flock -n "$holder_fd" || exit 1
+    : > "$TMP_DIR/lock-held"
+    sleep 30
+) &
+holder_pid=$!
+for _ in $(seq 1 100); do [[ -e "$TMP_DIR/lock-held" ]] && break; sleep 0.05; done
+[[ -e "$TMP_DIR/lock-held" ]] || fail "lock holder did not start"
+output="$(uraam_restore <<< $'1\ny' 2>&1 || true)"
+[[ "$(count_install_existing)" -eq 0 ]] || fail "restore ran while the lock was held"
+grep -q 'holds the device lock' <<< "$output" || fail "restore did not report the held lock: $output"
+kill "$holder_pid" 2>/dev/null || true
+wait "$holder_pid" 2>/dev/null || true
+pass "restore refuses while another mutation holds the shared lock"
+
+# 10. Restore refuses a pending journal, for both pending states, and keeps it.
+for pending in started uncertain; do
+    reset_log
+    jq -n --arg state "$pending" '{version:1,state:$state,timestamp:"2026-01-01T00:00:00Z",backend:"ADB",serial:"TEST-SERIAL",model:"TestPhone",action:"uninstall",package:"com.example.one",index:1,total:1}' > "$URAAM_OPERATION_JOURNAL"
+    output="$(uraam_restore <<< $'1\ny\nNO' 2>&1 || true)"
+    [[ "$(count_install_existing)" -eq 0 ]] || fail "restore ran with a $pending journal"
+    [[ -f "$URAAM_OPERATION_JOURNAL" ]] || fail "restore removed the $pending journal"
+    grep -qi 'Unfinished operation' <<< "$output" || fail "restore did not report the $pending journal: $output"
+done
+rm -f "$URAAM_OPERATION_JOURNAL"
+pass "restore refuses and keeps a pending operation journal"
+
+# 11. Apply cannot take the lock while a restore batch runs.
+reset_log
+MOCK_RESTORE_SLEEP=1 uraam_restore <<< $'1\ny' >/dev/null 2>&1 &
+restore_pid=$!
+for _ in $(seq 1 100); do grep -q 'install-existing' "$MOCK_ADB_LOG" 2>/dev/null && break; sleep 0.05; done
+if acquire_apply_lock; then
+    release_apply_lock
+    kill "$restore_pid" 2>/dev/null || true
+    wait "$restore_pid" 2>/dev/null || true
+    fail "apply acquired the lock during a restore batch"
+fi
+wait "$restore_pid" || true
+pass "apply is excluded while a restore batch holds the lock"
+
+# 12. The APK installer refuses while the lock is held.
+reset_log
+: > "$MOCK_ADB_LOG"
+(
+    exec {holder_fd}>"$URAAM_APPLY_LOCK"
+    flock -n "$holder_fd" || exit 1
+    : > "$TMP_DIR/lock-held-2"
+    sleep 30
+) &
+holder_pid=$!
+for _ in $(seq 1 100); do [[ -e "$TMP_DIR/lock-held-2" ]] && break; sleep 0.05; done
+output="$(uraam_installer <<< $'y\nn' 2>&1 || true)"
+[[ "$(count_apk_install)" -eq 0 ]] || fail "installer ran while the lock was held"
+grep -q 'holds the device lock' <<< "$output" || fail "installer did not report the held lock: $output"
+kill "$holder_pid" 2>/dev/null || true
+wait "$holder_pid" 2>/dev/null || true
+pass "APK installer refuses while another mutation holds the shared lock"
