@@ -46,13 +46,14 @@ jobs:
           bash -n tests/test-installer-layouts.sh
           bash -n tests/test-release-resolution.sh
           bash -n tests/test-install-restore-safety.sh
+          bash -n tests/test-conditional-policy.sh
           bash -n tests/test-inventory-single-segment.sh
           python3 -m py_compile tests/validate_uad_metadata.py
           python3 -m py_compile scripts/validate-debloat-json.py
           python3 -m py_compile tests/test-validate-debloat-json.py
 
       - name: Run ShellCheck
-        run: shellcheck --severity=error uraam.sh installer.sh tests/test-preview-dry-run.sh tests/test-interrupted-process.sh tests/test-installer-layouts.sh tests/test-release-resolution.sh tests/test-install-restore-safety.sh tests/test-inventory-single-segment.sh
+        run: shellcheck --severity=error uraam.sh installer.sh tests/test-preview-dry-run.sh tests/test-interrupted-process.sh tests/test-installer-layouts.sh tests/test-release-resolution.sh tests/test-install-restore-safety.sh tests/test-inventory-single-segment.sh tests/test-conditional-policy.sh
 
       - name: Validate bundled UAD-NG metadata
         run: python3 tests/validate_uad_metadata.py
@@ -77,3 +78,6 @@ jobs:
 
       - name: Test recovery after abrupt process termination
         run: bash tests/test-interrupted-process.sh
+
+      - name: Test conditional-reversibility policy
+        run: bash tests/test-conditional-policy.sh

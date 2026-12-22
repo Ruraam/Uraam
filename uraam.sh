@@ -1230,9 +1230,58 @@ uraam_debloat() {
         *) warn "Operation cancelled; no changes made."; return 0 ;;
     esac
 
-    printf 'Type exactly "APPLY %s" to confirm these %s operation(s): ' "$operation_count" "$operation_count"
+    # Reversibility before any uninstall, same policy as the Rust engine:
+    # no APK code is a refusal, a writable APK needs the reinforced phrase.
+    local conditional_count=0 unavailable_count=0 code_path raw_path expected_confirm
+    for pkg in "${SELECTED_PACKAGES[@]}"; do
+        if ! raw_path="$(run_device_bounded pm path --user 0 "$pkg" 2>/dev/null)"; then
+            ((unavailable_count+=1))
+            err "Cannot read the APK code path: $pkg"
+            continue
+        fi
+        code_path="$(printf '%s\n' "$raw_path" | sed -n 's/^package://p')"
+        code_path="${code_path%%$'\n'*}"
+        if [[ -z "$code_path" ]]; then
+            ((unavailable_count+=1))
+            err "No APK code path for $pkg: restore would be unavailable."
+            continue
+        fi
+        if ! valid_device_path "$code_path"; then
+            ((unavailable_count+=1))
+            err "Invalid APK code path for $pkg."
+            continue
+        fi
+        if ! run_device_bounded test -e "$code_path" >/dev/null 2>&1; then
+            if (( DEVICE_COMMAND_TIMED_OUT )); then
+                err "APK code check timed out; no changes made."
+                return 1
+            fi
+            ((unavailable_count+=1))
+            err "APK code missing for $pkg ($code_path): restore would be unavailable."
+            continue
+        fi
+        case "$code_path" in
+            /system/*|/system_ext/*|/product/*|/vendor/*|/odm/*|/apex/*|/cust/*|/my_*/*) ;;
+            *)
+                ((conditional_count+=1))
+                warn "Conditional reversibility: $pkg ($code_path) is on a writable partition."
+                warn "The uninstall may delete the APK; restore is not guaranteed."
+                ;;
+        esac
+    done
+    if (( unavailable_count > 0 )); then
+        err "Refusing: $unavailable_count package(s) have no restorable APK code. No changes made."
+        return 1
+    fi
+    expected_confirm="APPLY $operation_count"
+    if (( conditional_count > 0 )); then
+        expected_confirm="APPLY $operation_count CONDITIONAL"
+        warn "Type CONDITIONAL only if you accept that the APK of $conditional_count package(s) may be deleted."
+    fi
+
+    printf 'Type exactly "%s" to confirm these %s operation(s): ' "$expected_confirm" "$operation_count"
     read -r confirm
-    [[ "$confirm" == "APPLY $operation_count" ]] || {
+    [[ "$confirm" == "$expected_confirm" ]] || {
         warn "Confirmation did not match. No changes made."
         return 0
     }
@@ -1306,6 +1355,20 @@ uraam_debloat() {
         warn "Run Preview again; no changes made."
         return 1
     fi
+
+    # Revalidate APK code availability under the lock: the verdict shown
+    # before the confirmation must still hold.
+    for pkg in "${SELECTED_PACKAGES[@]}"; do
+        raw_path="$(run_device_bounded pm path --user 0 "$pkg" 2>/dev/null)" || raw_path=""
+        code_path="$(printf '%s\n' "$raw_path" | sed -n 's/^package://p')"
+        code_path="${code_path%%$'\n'*}"
+        if [[ -z "$code_path" ]] || ! valid_device_path "$code_path" ||
+            ! run_device_bounded test -e "$code_path" >/dev/null 2>&1; then
+            release_apply_lock
+            err "The APK code of $pkg is no longer available; no changes made."
+            return 1
+        fi
+    done
 
     for index in "${!SELECTED_PACKAGES[@]}"; do
         pkg="${SELECTED_PACKAGES[$index]}"
@@ -1534,7 +1597,8 @@ uraam_restore() {
             ((failed+=1))
             continue
         fi
-        code_path="$(sed -n 's/^[[:space:]]*codePath=//p' "$output_file" | head -1)"
+        code_path="$(sed -n 's/^[[:space:]]*codePath=//p' "$output_file")"
+        code_path="${code_path%%$'\n'*}"
         if [[ -z "$code_path" ]]; then
             err "not restored: APK_MISSING (no code path recorded)"
             ((failed+=1))
