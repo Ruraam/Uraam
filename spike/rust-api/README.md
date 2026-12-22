@@ -205,6 +205,60 @@ process startup, discovery and JSON parsing):
 
 ADB round trips dominate; no speed-up is claimed for transport time.
 
+## Plan preview (`uraam-plan`)
+
+The second binary computes the ordered dry-run plan an apply would execute,
+and contains no apply path.
+
+- `PlannedOperation` has private fields and is only built from a
+  `SelectablePackage` (already `SafeRisk` + `ProfileAddressableId`).
+- `PlanEntry` is either `Selectable` (with the manual-selection flag and an
+  optional operation) or `Refused` with a named reason
+  (`SINGLE_SEGMENT`, `PROTECTED`, `NOT_INSTALLED`, `UNSAFE`, `UNKNOWN`).
+  Unsafe, unknown, protected and single-segment packages therefore cannot
+  enter the operation list.
+- Entries keep the engine's group order: selectable, Unsafe, unknown,
+  protected, absent, each in profile order (the loader sorts and dedupes).
+- A plan carries the device identity, the exact sorted inventory and the
+  catalogue revision it was computed from. `--check saved.json` re-reads the
+  current session and answers `fresh` or `stale` with named reasons
+  (`MODEL_CHANGED`, `INVENTORY_CHANGED`, …), never silently reusable.
+
+```bash
+./target/release/uraam-plan --adb --profile P.json --catalogue uad_lists.json     --selection 1,2 --action uninstall
+./target/release/uraam-plan --adb --check plan.json --catalogue uad_lists.json
+```
+
+Differential against the real `uraam_debloat` preview driven through stdin:
+**26/26 fixture cases identical** (groups, order, risk labels, operations,
+counts). Real S24+, read-only:
+
+| Profile | Result |
+|---|---|
+| `Safe-ASUS-ZenUI.json` | identical: 0 selectable, 1 protected, 9 missing, 0 operations |
+| `Willie169-Samsung-Oneui8.json` | identical: 12 selectable, 6 protected, 222 missing, 2 operations |
+
+No bundled `Safe-*` profile has a selectable package on this device; the
+operation case uses a bundled Samsung profile. Normalization: descriptions,
+categories and OEM advisory lines are ignored; the engine's dry-run
+confirmation is ignored when there is no operation (it returns before the mode
+prompt).
+
+Plan binary sizes:
+
+| Target | Unstripped | Stripped |
+|---|---:|---:|
+| aarch64 glibc | 5 264 792 B | **791 296 B** |
+| x86_64 glibc | 5 113 072 B | **816 024 B** |
+| aarch64 Bionic dynamic | 5 174 072 B | **732 360 B** |
+
+Plan timing (median): real ADB 2 564.32 ms total, of which 2 431.93 ms ADB
+transport and 132.39 ms outside transport (process start, discovery, parsing,
+plan), 15 runs; 121.92 ms on the same inventory as a fixture with no transport,
+100 runs. Termux Bionic smoke of the plan binary (732 360 B stripped) matches
+glibc on the normalized plan (SHA-256 identical); the ephemeral transfer was
+removed and its absence verified.
+
 ## Known limits
 
 - Real ADB is covered; **Shizuku and root are not**. A real `rish`/`su` path
@@ -226,5 +280,13 @@ ADB round trips dominate; no speed-up is claimed for transport time.
   deadline still returns. Real `adb` is a single client process.
 - `Safe-TCL-AndroidTV.json` (empty `apps`) and the digit-leading
   API/engine grammar remain reserved and unchanged.
-- CI: `.github/workflows/rust-api-spike.yml` runs the glibc tests and the
-  differential on ubuntu-latest.
+- Plan differential: the Bash oracle is the interactive preview driven by
+  stdin, not the GUI; the normalization above is explicit.
+- An empty or missing catalogue is refused by the Rust plan, while the Bash
+  preview continues with every entry Unknown (which is still non-selectable).
+  Rust is stricter here; no permissive operation results.
+- The plan JSON carries the device serial because revalidation needs it;
+  reports and logs must redact it.
+- CI: `.github/workflows/rust-api-spike.yml` runs the glibc tests and both
+  fixture differentials on ubuntu-latest; the real-device differential and
+  the SHIZUKU scenarios run locally.

@@ -117,23 +117,46 @@ pub fn execute(command: &str, transport: &dyn Transport, limits: &Limits) -> Api
     }
 }
 
-fn device_info(session: &Session<'_>, backend: &Backend, transport: &dyn Transport) -> ApiOutput {
+/// Device identity read once per session, with the consistency guard.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DeviceIdentity {
+    pub model: String,
+    pub oem: String,
+    pub rom_name: String,
+    pub rom_version: String,
+}
+
+/// Read the identity properties and refuse mixed metadata.
+pub fn read_identity(session: &Session<'_>) -> Result<DeviceIdentity, ApiOutput> {
     let getprop = |property| session.getprop(property);
     let model = device::device_model(getprop);
-    let (rom, rom_version) = device::rom_info(getprop);
+    let (rom_name, rom_version) = device::rom_info(getprop);
     let oem = device::oem_family(getprop);
     if let Some(error) = session.take_identity_error() {
         let property = match error {
             TransportError::InconsistentIdentity { property, .. } => property,
             _ => "device".to_owned(),
         };
-        return ApiOutput::error(
+        return Err(ApiOutput::error(
             EXIT_DEVICE,
             &format!(
                 "Device identity changed during the read ({property}); mixed metadata was refused."
             ),
-        );
+        ));
     }
+    Ok(DeviceIdentity {
+        model,
+        oem,
+        rom_name,
+        rom_version,
+    })
+}
+
+fn device_info(session: &Session<'_>, backend: &Backend, transport: &dyn Transport) -> ApiOutput {
+    let identity = match read_identity(session) {
+        Ok(identity) => identity,
+        Err(output) => return output,
+    };
     ApiOutput::json(
         0,
         json!({
@@ -141,27 +164,36 @@ fn device_info(session: &Session<'_>, backend: &Backend, transport: &dyn Transpo
             "version": transport.engine_version(),
             "backend": backend.kind.as_str(),
             "serial": serial_or_null(backend),
-            "model": model,
-            "oem": oem,
-            "rom": {"name": rom, "version": rom_version}
+            "model": identity.model,
+            "oem": identity.oem,
+            "rom": {"name": identity.rom_name, "version": identity.rom_version}
         }),
     )
 }
 
-fn list_packages(session: &Session<'_>, backend: &Backend, limits: &Limits) -> ApiOutput {
+/// Read and validate the active inventory, with the contract errors.
+pub fn read_inventory(
+    session: &Session<'_>,
+    limits: &Limits,
+) -> Result<InstalledPackages, ApiOutput> {
     let active_raw = match capture(
         &device_output(session, DeviceCommand::ListPackages(PackageListMode::All)),
         limits.inventory,
     ) {
         Ok(raw) => raw,
         Err(error) if error.as_status() == 126 => {
-            return ApiOutput::error(EXIT_LIMIT, MSG_INVENTORY_TOO_LARGE);
+            return Err(ApiOutput::error(EXIT_LIMIT, MSG_INVENTORY_TOO_LARGE));
         }
-        Err(_) => return ApiOutput::error(EXIT_DEVICE, MSG_INVENTORY_UNRELIABLE),
+        Err(_) => return Err(ApiOutput::error(EXIT_DEVICE, MSG_INVENTORY_UNRELIABLE)),
     };
-    let active = match InstalledPackages::parse_pm_output(&active_raw, false) {
+    InstalledPackages::parse_pm_output(&active_raw, false)
+        .map_err(|_| ApiOutput::error(EXIT_DEVICE, MSG_INVENTORY_UNRELIABLE))
+}
+
+fn list_packages(session: &Session<'_>, backend: &Backend, limits: &Limits) -> ApiOutput {
+    let active = match read_inventory(session, limits) {
         Ok(packages) => packages,
-        Err(_) => return ApiOutput::error(EXIT_DEVICE, MSG_INVENTORY_UNRELIABLE),
+        Err(output) => return output,
     };
     // Classification is best-effort: any failure is an empty subset.
     let system = best_effort_subset(session, PackageListMode::System, limits.inventory);
