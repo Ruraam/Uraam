@@ -138,6 +138,8 @@ pub enum PackageListMode {
     AllIncludingUninstalled,
     System,
     User,
+    /// Disabled packages for user 0 (`pm list packages -d --user 0`).
+    Disabled,
 }
 
 impl PackageListMode {
@@ -147,6 +149,7 @@ impl PackageListMode {
             PackageListMode::AllIncludingUninstalled => "pm list packages -u --user 0",
             PackageListMode::System => "pm list packages -s --user 0",
             PackageListMode::User => "pm list packages -3 --user 0",
+            PackageListMode::Disabled => "pm list packages -d --user 0",
         }
     }
 }
@@ -189,6 +192,12 @@ impl ReadCommand {
             }
             ReadCommand::ListPackages(PackageListMode::AllIncludingUninstalled) => {
                 vec!["pm", "list", "packages", "-u", "--user", "0"]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect()
+            }
+            ReadCommand::ListPackages(PackageListMode::Disabled) => {
+                vec!["pm", "list", "packages", "-d", "--user", "0"]
                     .into_iter()
                     .map(str::to_owned)
                     .collect()
@@ -399,6 +408,7 @@ mod tests {
             ReadCommand::ListPackages(PackageListMode::AllIncludingUninstalled),
             ReadCommand::ListPackages(PackageListMode::System),
             ReadCommand::ListPackages(PackageListMode::User),
+            ReadCommand::ListPackages(PackageListMode::Disabled),
             ReadCommand::PackagePaths(package.clone()),
             ReadCommand::PackageDump(package),
         ];

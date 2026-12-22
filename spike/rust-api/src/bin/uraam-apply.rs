@@ -20,6 +20,7 @@ use uraam_api::contract::{EXIT_ENGINE, EXIT_USAGE, error_body};
 use uraam_api::limits::Limits;
 use uraam_api::plan::PlanIdentity;
 use uraam_api::session::ActiveTransport;
+use uraam_api::state::DeviceInventoryState;
 use uraam_api::transport::{PackageListMode, Session};
 
 use uraam_core::catalogue::Catalogue;
@@ -163,8 +164,8 @@ fn run(options: &Options) -> Result<Value, Failure> {
         MAX_SCRIPT_BYTES,
     )
     .map_err(|message| Failure::new(EXIT_ENGINE, message))?;
-    let initial_active = initial_active(&script_value).map_err(apply_failure)?;
-    let mut apply_transport = SimulatedApplyTransport::from_json(&script_value, initial_active)
+    let initial_state = initial_state(&script_value).map_err(apply_failure)?;
+    let mut apply_transport = SimulatedApplyTransport::from_json(&script_value, initial_state)
         .map_err(|message| Failure::new(EXIT_USAGE, message))?;
 
     let active = ActiveTransport::open(options.fixture.clone(), options.adb)
@@ -181,12 +182,17 @@ fn run(options: &Options) -> Result<Value, Failure> {
             read_identity(&session).map_err(|output| ApplyError::StateRefresh(output.render()))?;
         let all = read_package_list(&session, PackageListMode::AllIncludingUninstalled, &limits)
             .map_err(|output| ApplyError::StateRefresh(output.render()))?;
-        let active_packages = read_package_list(&session, PackageListMode::All, &limits)
+        let active = read_package_list(&session, PackageListMode::All, &limits)
+            .map_err(|output| ApplyError::StateRefresh(output.render()))?;
+        let disabled = read_package_list(&session, PackageListMode::Disabled, &limits)
             .map_err(|output| ApplyError::StateRefresh(output.render()))?;
         Ok(ApplyState {
             identity: PlanIdentity::from_parts(backend, &identity),
-            all,
-            active: active_packages,
+            inventory: DeviceInventoryState {
+                all,
+                active,
+                disabled,
+            },
             catalogue_revision: catalogue.revision().to_owned(),
         })
     };
@@ -201,6 +207,7 @@ fn run(options: &Options) -> Result<Value, Failure> {
     let request = ApplyRequest {
         plan: &plan,
         backup: &backup,
+        backup_path: options.backup.as_deref().expect("checked"),
         catalogue: &catalogue,
         lock_path: Path::new(&lock),
         journal_path: Path::new(&journal),
@@ -226,21 +233,41 @@ fn apply_failure(error: ApplyError) -> Failure {
     Failure::new(error.code(), message)
 }
 
-fn initial_active(value: &Value) -> Result<InstalledPackages, ApplyError> {
-    let Some(list) = value.get("initial_active") else {
+fn initial_state(value: &Value) -> Result<DeviceInventoryState, ApplyError> {
+    if let Some(initial) = value.get("initial") {
+        return Ok(DeviceInventoryState {
+            all: parse_inventory_list(initial.get("all"), "initial.all")?,
+            active: parse_inventory_list(initial.get("active"), "initial.active")?,
+            disabled: parse_inventory_list(initial.get("disabled"), "initial.disabled")?,
+        });
+    }
+    // Compatibility with the first script shape: active only, all = active.
+    let active = parse_inventory_list(value.get("initial_active"), "initial_active")?;
+    Ok(DeviceInventoryState {
+        all: active.clone(),
+        active,
+        disabled: InstalledPackages::default(),
+    })
+}
+
+fn parse_inventory_list(
+    value: Option<&Value>,
+    field: &str,
+) -> Result<InstalledPackages, ApplyError> {
+    let Some(value) = value else {
         return Ok(InstalledPackages::default());
     };
-    let list = list
+    let list = value
         .as_array()
-        .ok_or_else(|| ApplyError::InvalidPlan("'initial_active' must be an array".to_owned()))?;
+        .ok_or_else(|| ApplyError::InvalidPlan(format!("'{field}' must be an array")))?;
     let mut packages = Vec::new();
     for item in list {
-        let name = item.as_str().ok_or_else(|| {
-            ApplyError::InvalidPlan("'initial_active' entries must be strings".to_owned())
-        })?;
+        let name = item
+            .as_str()
+            .ok_or_else(|| ApplyError::InvalidPlan(format!("'{field}' entries must be strings")))?;
         packages.push(
             PackageId::parse(name, PackageGrammar::Inventory).map_err(|_| {
-                ApplyError::InvalidPlan(format!("invalid initial_active package: {name:?}"))
+                ApplyError::InvalidPlan(format!("invalid package in {field}: {name:?}"))
             })?,
         );
     }

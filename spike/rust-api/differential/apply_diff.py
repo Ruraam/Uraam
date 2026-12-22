@@ -45,6 +45,7 @@ BASE_RESPONSES = {
     },
     "pm list packages -s --user 0": {"stdout": "package:com.example.a\n"},
     "pm list packages -3 --user 0": {"stdout": "package:com.example.b\n"},
+    "pm list packages -d --user 0": {"stdout": ""},
 }
 
 
