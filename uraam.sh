@@ -243,7 +243,7 @@ acquire_apply_lock() {
     if ! flock -n "$URAAM_LOCK_FD"; then
         exec {URAAM_LOCK_FD}>&-
         URAAM_LOCK_FD=""
-        err "Another URAAM apply session holds the device lock."
+        err "Another URAAM mutation (apply, restore or install) holds the device lock."
         return 1
     fi
 }
@@ -1461,6 +1461,16 @@ uraam_restore() {
     msg "${CYAN}URAAM | RESTORER${NC}"
     msg "${BLUE}=========================================${NC}"
     require_backend || return 1
+
+    # Mutating operations share one lock: refuse a pending operation journal
+    # before the user is asked anything, exactly like the debloater.
+    acquire_apply_lock || return 1
+    if ! recover_pending_operation; then
+        release_apply_lock
+        return 1
+    fi
+    release_apply_lock
+
     select_json_file "$BACKUPS_DIR" "Available restoration lists:" || return 1
     load_packages_from_json "$SELECTED_FILE" || { pause; return 1; }
 
@@ -1481,6 +1491,21 @@ uraam_restore() {
     start_log restore "$LOGR_DIR" uraam-restore || return 1
     local success=0 failed=0 pkg output output_file
     output_file="$(mktemp)" || { err "Cannot allocate an output file."; return 1; }
+    acquire_apply_lock || { rm -f -- "$output_file"; return 1; }
+    if [[ -e "$URAAM_OPERATION_JOURNAL" ]]; then
+        release_apply_lock
+        rm -f -- "$output_file"
+        err "A pending operation appeared before restore; run reconciliation again."
+        return 1
+    fi
+    # Revalidate under the lock: another URAAM process may have changed the
+    # device between the pre-batch check and the lock.
+    if ! verify_device_identity "$initial_device_model" "$oem_family" "$rom_info"; then
+        release_apply_lock
+        rm -f -- "$output_file"
+        warn "Device model, OEM or ROM identity changed while acquiring the apply lock; no package restored."
+        return 1
+    fi
     for pkg in "${PACKAGES[@]}"; do
         printf '%s: ' "$pkg"
         if run_device_bounded pm install-existing --user 0 "$pkg" >"$output_file" 2>&1; then
@@ -1500,6 +1525,7 @@ uraam_restore() {
             fi
         fi
     done
+    release_apply_lock
     rm -f -- "$output_file"
     msg "${BLUE}----------------------------------------${NC}"
     msg "Summary: ${GREEN}$success restored${NC}, ${RED}$failed failed${NC}."
@@ -1578,6 +1604,13 @@ uraam_installer() {
     msg "${BLUE}----------------------------------------${NC}"
     require_backend || return 1
 
+    acquire_apply_lock || return 1
+    if ! recover_pending_operation; then
+        release_apply_lock
+        return 1
+    fi
+    release_apply_lock
+
     local -a apks=()
     shopt -s nullglob
     apks=("$APP_DIR"/*.apk)
@@ -1603,6 +1636,19 @@ uraam_installer() {
     fi
 
     output_file="$(mktemp)" || { err "Cannot allocate an output file."; return 1; }
+    acquire_apply_lock || { rm -f -- "$output_file"; return 1; }
+    if [[ -e "$URAAM_OPERATION_JOURNAL" ]]; then
+        release_apply_lock
+        rm -f -- "$output_file"
+        err "A pending operation appeared before installation; run reconciliation again."
+        return 1
+    fi
+    if ! verify_device_identity "$initial_device_model" "$oem_family" "$rom_info"; then
+        release_apply_lock
+        rm -f -- "$output_file"
+        warn "Device model, OEM or ROM identity changed while acquiring the apply lock; no APK was installed."
+        return 1
+    fi
     for apk in "${apks[@]}"; do
         printf 'Installing %s... ' "$(basename "$apk")"
         if install_one_apk "$apk" >"$output_file" 2>&1; then
@@ -1620,6 +1666,7 @@ uraam_installer() {
             ((fail_count+=1))
         fi
     done
+    release_apply_lock
     rm -f -- "$output_file"
     msg "Summary: ${GREEN}$ok_count installed${NC}, ${RED}$fail_count failed${NC}."
     pause
