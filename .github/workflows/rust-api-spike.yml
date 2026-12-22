@@ -67,6 +67,11 @@ jobs:
             echo "URAAM_API_FIXTURE changed a production build" >&2; exit 1
           fi
 
+      - name: Packaging engine build and integrity
+        run: |
+          spike/rust-api/packaging/build-engine.sh
+          spike/rust-api/packaging/build-engine.sh --verify
+
       - name: Clippy
         run: |
           cargo clippy --locked --manifest-path spike/rust-core/Cargo.toml --all-targets -- -D warnings

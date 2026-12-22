@@ -20,7 +20,7 @@ use uraam_api::catalogue_source::CatalogueSource;
 use uraam_api::contract::{EXIT_ENGINE, EXIT_USAGE, error_body};
 use uraam_api::limits::Limits;
 use uraam_api::plan::PlanIdentity;
-use uraam_api::reversibility::{DeviceReversibility, ReversibilitySource};
+use uraam_api::reversibility::{DeviceReversibility, Reversibility, ReversibilitySource};
 use uraam_api::session::ActiveTransport;
 use uraam_api::state::DeviceInventoryState;
 use uraam_api::transport::{PackageListMode, Session};
@@ -60,6 +60,7 @@ struct Options {
     script: Option<String>,
     confirmation: Option<String>,
     reconcile: Option<String>,
+    allow_conditional: bool,
     journal: Option<String>,
     lock: Option<String>,
 }
@@ -98,6 +99,7 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
         script: None,
         confirmation: None,
         reconcile: None,
+        allow_conditional: false,
         journal: None,
         lock: None,
     };
@@ -117,6 +119,7 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
             "--script" => options.script = Some(next_value(args, &mut index, "--script")?),
             "--confirm" => options.confirmation = Some(next_value(args, &mut index, "--confirm")?),
             "--reconcile" => options.reconcile = Some(next_value(args, &mut index, "--reconcile")?),
+            "--allow-conditional" => options.allow_conditional = true,
             "--journal" => options.journal = Some(next_value(args, &mut index, "--journal")?),
             "--lock" => options.lock = Some(next_value(args, &mut index, "--lock")?),
             "--adb" => options.adb = true,
@@ -231,7 +234,25 @@ fn run(options: &Options) -> Result<Value, Failure> {
         journal_path: Path::new(&journal),
         confirmation: options.confirmation.as_deref().expect("checked"),
         reconcile: options.reconcile.as_deref(),
+        allow_conditional: options.allow_conditional,
     };
+    let conditional: Vec<&str> = plan
+        .operations()
+        .iter()
+        .filter(|(package, _)| {
+            matches!(
+                plan.reversibility(package),
+                Some(Reversibility::Conditional { .. })
+            )
+        })
+        .map(|(package, _)| package.as_str())
+        .collect();
+    if !conditional.is_empty() {
+        eprintln!(
+            "WARNING: conditional reversibility for {}: the APK may be deleted by the uninstall and the restore is not guaranteed.",
+            conditional.join(", ")
+        );
+    }
     let report = match &active {
         ActiveTransport::Adb(adb) => {
             if options.script.is_some() {

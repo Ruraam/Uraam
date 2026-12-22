@@ -6,6 +6,8 @@ import json
 import math
 import re
 import unicodedata
+from dataclasses import dataclass
+from enum import Enum
 from typing import Any
 
 
@@ -535,6 +537,56 @@ def request_is_current(
 ) -> bool:
     """Allow a view-bound callback only while its originating view is active."""
     return not closing and expected_view_generation == current_view_generation
+
+ENGINE_ENV = "URAAM_API_ENGINE"
+
+
+class Engine(str, Enum):
+    """Which read-only JSON bridge answers the GUI."""
+
+    BASH = "bash"
+    RUST = "rust"
+
+
+@dataclass(frozen=True)
+class EngineSelection:
+    engine: Engine
+    fallback_reason: str | None = None
+
+
+def choose_engine(option: str | None, env: str | None) -> Engine:
+    """Explicit option first, then the documented environment variable.
+
+    No value means the Bash engine: it stays the default.
+    """
+    value = option if option is not None else env
+    if value in (None, ""):
+        return Engine.BASH
+    if value == Engine.BASH.value:
+        return Engine.BASH
+    if value == Engine.RUST.value:
+        return Engine.RUST
+    raise ValueError(f"unknown engine {value!r}: expected 'bash' or 'rust'")
+
+
+def select_api_engine(
+    engine: Engine, rust_available: bool, read_only: bool
+) -> EngineSelection:
+    """Apply the fallback rules.
+
+    A fallback to Bash is allowed only for a read-only request when the Rust
+    engine is technically unavailable. It is never allowed after a security
+    refusal, a validation error or an uncertain mutation: the caller passes
+    ``read_only=False`` for those.
+    """
+    if engine is Engine.BASH:
+        return EngineSelection(Engine.BASH)
+    if rust_available:
+        return EngineSelection(Engine.RUST)
+    if read_only:
+        return EngineSelection(Engine.BASH, "the Rust engine is technically unavailable")
+    raise RuntimeError("the Rust engine is unavailable and this request may mutate the device")
+
 
 def coalesce_pending_request(
     _current: tuple[str, Any] | None,

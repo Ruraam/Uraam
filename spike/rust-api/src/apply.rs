@@ -185,6 +185,11 @@ impl ApplyPlanView {
         &self.snapshot
     }
 
+    /// The plan's reversal verdict for one operation.
+    pub fn reversibility(&self, package: &PackageId) -> Option<&Reversibility> {
+        self.reversibility.get(package)
+    }
+
     pub fn operations(&self) -> &[(PackageId, PlanAction)] {
         &self.operations
     }
@@ -199,6 +204,9 @@ pub struct ApplyRequest<'a> {
     pub journal_path: &'a Path,
     pub confirmation: &'a str,
     pub reconcile: Option<&'a str>,
+    /// Accept operations whose APK code is on a writable partition. The
+    /// confirmation becomes `APPLY N CONDITIONAL`.
+    pub allow_conditional: bool,
 }
 
 /// One package's outcome.
@@ -366,6 +374,11 @@ pub enum ApplyError {
     ReversibilityLost {
         package: String,
     },
+    /// Some operations are only conditionally reversible and the run did not
+    /// opt in with the reinforced confirmation.
+    ConditionalNotAllowed {
+        packages: Vec<String>,
+    },
     StateRefresh(String),
     Journal(String),
     Transport(String),
@@ -416,6 +429,10 @@ impl ApplyError {
             }
             ApplyError::ReversibilityLost { package } => format!(
                 "the APK code for {package} is no longer available; refusing before any mutation"
+            ),
+            ApplyError::ConditionalNotAllowed { packages } => format!(
+                "conditional reversibility for {}: the APK may be deleted by the uninstall and the restore is not guaranteed; pass --allow-conditional and confirm APPLY N CONDITIONAL",
+                packages.join(", ")
             ),
             ApplyError::StateRefresh(message) => {
                 format!("cannot refresh device state: {message}")
@@ -552,7 +569,28 @@ where
         JournalState::Absent | JournalState::Cleared => {}
     }
 
-    let expected_confirmation = format!("APPLY {}", revalidated.len());
+    // A conditional verdict is refused by default; accepting it needs the
+    // explicit flag and a reinforced confirmation that names the risk.
+    let conditional: Vec<String> = revalidated
+        .iter()
+        .filter(|operation| {
+            matches!(
+                request.plan.reversibility.get(operation.package()),
+                Some(Reversibility::Conditional { .. })
+            )
+        })
+        .map(|operation| operation.package().as_str().to_owned())
+        .collect();
+    if !conditional.is_empty() && !request.allow_conditional {
+        return Err(ApplyError::ConditionalNotAllowed {
+            packages: conditional,
+        });
+    }
+    let expected_confirmation = if conditional.is_empty() {
+        format!("APPLY {}", revalidated.len())
+    } else {
+        format!("APPLY {} CONDITIONAL", revalidated.len())
+    };
     if request.confirmation != expected_confirmation {
         // A cancel after a reconcile must not claim the journal is absent.
         let journal_final =
@@ -1630,6 +1668,7 @@ mod tests {
             journal_path: journal,
             confirmation,
             reconcile: None,
+            allow_conditional: false,
         }
     }
 
@@ -2086,6 +2125,147 @@ mod tests {
             ApplyPlanView::from_json(&document),
             Err(ApplyError::InvalidPlan(_))
         ));
+    }
+
+    fn conditional_state(inventory: DeviceInventoryState) -> ApplyState {
+        let mut state = state(inventory);
+        for package in ["com.example.a", "com.example.b"] {
+            state.reversibility.insert(
+                id(package),
+                Reversibility::Conditional {
+                    reason: "WRITABLE_APK".to_owned(),
+                },
+            );
+        }
+        state
+    }
+
+    fn conditional_view(selected: &[&str]) -> ApplyPlanView {
+        let mut view = plan_view(selected);
+        let packages: Vec<PackageId> = view
+            .operations
+            .iter()
+            .map(|(package, _)| package.clone())
+            .collect();
+        for package in packages {
+            view.reversibility.insert(
+                package,
+                Reversibility::Conditional {
+                    reason: "WRITABLE_APK".to_owned(),
+                },
+            );
+        }
+        view
+    }
+
+    #[test]
+    fn conditional_reversibility_is_refused_by_default() {
+        let (dir, _view, saved, catalogue, inventory) = normal_setup();
+        let view = conditional_view(&["com.example.a", "com.example.b"]);
+        let lock = dir.path().join("apply.lock");
+        let journal_path = dir.path().join("journal.json");
+        let mut transport = scripted();
+        let error = apply(
+            request(&view, &saved, &catalogue, &lock, &journal_path, "APPLY 2"),
+            || Ok(conditional_state(inventory.clone())),
+            &mut transport,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            ApplyError::ConditionalNotAllowed {
+                packages: vec!["com.example.a".to_owned(), "com.example.b".to_owned()]
+            }
+        );
+        assert!(!journal_path.exists());
+    }
+
+    #[test]
+    fn conditional_reversibility_needs_the_reinforced_confirmation() {
+        let (dir, _view, saved, catalogue, inventory) = normal_setup();
+        let view = conditional_view(&["com.example.a", "com.example.b"]);
+        let lock = dir.path().join("apply.lock");
+        let journal_path = dir.path().join("journal.json");
+        let mut transport = scripted();
+        let mut run_request = request(&view, &saved, &catalogue, &lock, &journal_path, "APPLY 2");
+        run_request.allow_conditional = true;
+        let report = apply(
+            run_request,
+            || Ok(conditional_state(inventory.clone())),
+            &mut transport,
+        )
+        .unwrap();
+        assert!(report.cancelled());
+        assert!(!journal_path.exists());
+
+        let mut transport = scripted();
+        let mut run_request = request(
+            &view,
+            &saved,
+            &catalogue,
+            &lock,
+            &journal_path,
+            "APPLY 2 CONDITIONAL",
+        );
+        run_request.allow_conditional = true;
+        let report = apply(
+            run_request,
+            || Ok(conditional_state(inventory.clone())),
+            &mut transport,
+        )
+        .unwrap();
+        assert!(!report.cancelled());
+        assert_eq!(report.to_json()["summary"]["applied"], 2);
+        assert_eq!(*report.journal_final(), JournalState::Cleared);
+    }
+
+    #[test]
+    fn guaranteed_keeps_the_ordinary_confirmation() {
+        let (dir, view, saved, catalogue, inventory) = normal_setup();
+        let lock = dir.path().join("apply.lock");
+        let journal_path = dir.path().join("journal.json");
+        let mut transport = scripted();
+        let mut run_request = request(
+            &view,
+            &saved,
+            &catalogue,
+            &lock,
+            &journal_path,
+            "APPLY 2 CONDITIONAL",
+        );
+        run_request.allow_conditional = true;
+        let report = apply(run_request, || Ok(state(inventory)), &mut transport).unwrap();
+        assert!(report.cancelled());
+    }
+
+    #[test]
+    fn the_conditional_flag_never_accepts_an_unavailable_verdict() {
+        let (dir, _view, saved, catalogue, inventory) = normal_setup();
+        let view = conditional_view(&["com.example.a", "com.example.b"]);
+        let lock = dir.path().join("apply.lock");
+        let journal_path = dir.path().join("journal.json");
+        let mut fresh = state(inventory.clone());
+        fresh.reversibility.insert(
+            id("com.example.a"),
+            Reversibility::Unavailable {
+                reason: "APK_MISSING".to_owned(),
+            },
+        );
+        let mut transport = scripted();
+        let mut run_request = request(
+            &view,
+            &saved,
+            &catalogue,
+            &lock,
+            &journal_path,
+            "APPLY 2 CONDITIONAL",
+        );
+        run_request.allow_conditional = true;
+        assert!(matches!(
+            apply(run_request, || Ok(fresh), &mut transport),
+            Err(ApplyError::ReversibilityLost { .. })
+        ));
+        assert!(!journal_path.exists());
     }
 
     #[test]

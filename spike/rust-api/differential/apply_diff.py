@@ -56,8 +56,9 @@ BASE_RESPONSES = {
 
 
 class Case:
-    def __init__(self, name, apply_responses, confirmation="APPLY 2"):
+    def __init__(self, name, apply_responses, confirmation="APPLY 2", conditional=False):
         self.name = name
+        self.conditional = conditional
         self.apply_responses = apply_responses
         self.confirmation = confirmation
 
@@ -68,6 +69,9 @@ CASES = [
     Case("timeout on first", {"com.example.a": [{"result": "timeout"}]}),
     Case("wrong confirmation", {"com.example.a": [{"result": "success"}], "com.example.b": [{"result": "success"}]}, confirmation="APPLY 1"),
     Case("garbage confirmation", {"com.example.a": [{"result": "success"}], "com.example.b": [{"result": "success"}]}, confirmation="nope"),
+    # The Rust engine refuses a conditional verdict by default; Bash has no
+    # such policy yet. Named divergence, checked explicitly in main().
+    Case("conditional refused", {"com.example.a": [{"result": "success"}], "com.example.b": [{"result": "success"}]}, conditional=True),
 ]
 
 
@@ -88,6 +92,16 @@ def bash_response(response):
     if result == "truncated":
         return {"status": 0, "stdout": "partial"}
     raise ValueError(response)
+
+
+def conditional_responses():
+    """The same packages, but their APK lives on a writable partition."""
+    responses = dict(BASE_RESPONSES)
+    responses["pm path --user 0 com.example.a"] = {"stdout": "package:/data/app/A/base.apk\n"}
+    responses["pm path --user 0 com.example.b"] = {"stdout": "package:/data/app/B/base.apk\n"}
+    responses["test -e /data/app/A/base.apk"] = {"status": 0}
+    responses["test -e /data/app/B/base.apk"] = {"status": 0}
+    return responses
 
 
 def write_repo(workspace: Path):
@@ -203,6 +217,10 @@ def journal_state(path: Path):
 
 def run_rust(case: Case, workspace: Path, repo: Path):
     fixture_path = workspace / "fixture.json"
+    if case.conditional:
+        document = json.loads(fixture_path.read_text(encoding="utf-8"))
+        document["responses"] = conditional_responses()
+        fixture_path.write_text(json.dumps(document), encoding="utf-8")
     profile = repo / "Configs" / "debloat" / "Test.json"
     catalogue = repo / "Configs" / "uad" / "uad_lists.json"
     plan_path = workspace / "plan.json"
@@ -277,6 +295,22 @@ def main() -> int:
             rust, rust_attempts, rust_journal, report = run_rust(case, workspace, repo)
             bash_journal = "clear" if bash_journal == "clear" else "uncertain"
             rust_journal = "clear" if rust_journal in ("cleared", "absent") else "uncertain"
+            if case.conditional:
+                named = (
+                    rust.returncode == 5
+                    and rust_attempts == []
+                    and bash_attempts == ["com.example.a", "com.example.b"]
+                )
+                if named:
+                    print(
+                        f"{case.name:24} named divergence: bash attempts {bash_attempts}, "
+                        "rust refuses (conditional policy)"
+                    )
+                else:
+                    failures += 1
+                    print(f"{case.name:24} UNEXPECTED: bash {bash_attempts} rust {rust_attempts} "
+                          f"rc={rust.returncode} {json.dumps(report)[:300]}")
+                continue
             problems = []
             if bash.returncode != 0 or rust.returncode != 0:
                 problems.append(f"rc bash={bash.returncode} rust={rust.returncode}")

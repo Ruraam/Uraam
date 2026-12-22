@@ -588,10 +588,21 @@ def main() -> int:
             failures.append(
                 f"missing APK: rust operations {operations} verdicts {verdicts}"
             )
-        else:
+        elif "com.example.absent" in attempts:
+            # This branch's uraam.sh predates the Bash fix (merged in main):
+            # the divergence is named, never hidden.
             print(
                 "missing APK: rust refuses com.example.absent (APK_MISSING), "
-                f"bash still attempts {attempts} [named divergence until the Bash fix]"
+                f"bash still attempts {attempts} [named divergence: old Bash copy]"
+            )
+        elif attempts != operations:
+            failures.append(
+                f"missing APK: bash attempts {attempts} != rust operations {operations}"
+            )
+        else:
+            print(
+                "missing APK: both engines refuse com.example.absent "
+                f"(APK_MISSING), bash attempts {attempts}"
             )
 
     print("== backup/restore differential ==")

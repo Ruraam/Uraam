@@ -476,13 +476,14 @@ def case_bash_restore_lock_gap() -> None:
         check("Bash restore acquires the apply lock", True)
     else:
         finding("Bash restore takes no apply lock",
-                "uraam_restore() runs pm install-existing without acquiring "
-                "Logs/debloat/apply.lock, so it is not excluded from a concurrent apply")
+                "uraam_restore() in this working copy runs pm install-existing "
+                "without acquiring Logs/debloat/apply.lock (main has the merged fix)")
     if journal_checked:
         check("Bash restore checks the apply journal", True)
     else:
         finding("Bash restore ignores a pending apply journal",
-                "an uncertain apply journal does not block uraam_restore()")
+                "an uncertain apply journal does not block uraam_restore() in "
+                "this working copy (main has the merged fix)")
 
 
 def main() -> int:

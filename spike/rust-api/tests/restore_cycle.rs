@@ -135,6 +135,7 @@ fn active_uninstalled_active_cycle_shares_one_lock_and_one_journal() {
             journal_path: &journal,
             confirmation: "APPLY 1",
             reconcile: None,
+            allow_conditional: false,
         },
         || {
             Ok(ApplyState {

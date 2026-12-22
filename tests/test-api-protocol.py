@@ -8,7 +8,12 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "GUI"))
 from api_protocol import (
+    ENGINE_ENV,
+    Engine,
+    EngineSelection,
     MAX_JSON_CONTAINER_ENTRIES,
+    choose_engine,
+    select_api_engine,
     MAX_JSON_INTEGER_DIGITS,
     MAX_JSON_STRING_BYTES,
     coalesce_pending_request,
@@ -22,6 +27,44 @@ from api_protocol import (
     request_is_current,
     take_pending_request,
 )
+
+
+class EngineSelectionTests(unittest.TestCase):
+    def test_bash_is_the_default(self):
+        self.assertEqual(choose_engine(None, None), Engine.BASH)
+        self.assertEqual(choose_engine(None, ""), Engine.BASH)
+        self.assertEqual(ENGINE_ENV, "URAAM_API_ENGINE")
+
+    def test_the_option_wins_over_the_documented_variable(self):
+        self.assertEqual(choose_engine("rust", "bash"), Engine.RUST)
+        self.assertEqual(choose_engine("bash", "rust"), Engine.BASH)
+        self.assertEqual(choose_engine(None, "rust"), Engine.RUST)
+
+    def test_an_unknown_engine_is_refused(self):
+        for value in ("Rust", "sh", "r", "rust "):
+            with self.assertRaises(ValueError):
+                choose_engine(value, None)
+
+    def test_rust_is_used_when_available(self):
+        self.assertEqual(
+            select_api_engine(Engine.RUST, rust_available=True, read_only=True),
+            EngineSelection(Engine.RUST),
+        )
+
+    def test_a_technical_unavailability_falls_back_for_read_only(self):
+        selection = select_api_engine(Engine.RUST, rust_available=False, read_only=True)
+        self.assertEqual(selection.engine, Engine.BASH)
+        self.assertIn("unavailable", selection.fallback_reason)
+
+    def test_no_fallback_for_a_mutating_request(self):
+        with self.assertRaises(RuntimeError):
+            select_api_engine(Engine.RUST, rust_available=False, read_only=False)
+
+    def test_bash_preference_ignores_rust_availability(self):
+        self.assertEqual(
+            select_api_engine(Engine.BASH, rust_available=True, read_only=True),
+            EngineSelection(Engine.BASH),
+        )
 
 
 class ApiProtocolTests(unittest.TestCase):

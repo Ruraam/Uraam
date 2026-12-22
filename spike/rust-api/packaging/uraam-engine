@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Launch the right URAAM Rust engine binary for this system.
+#
+# Detection: Bionic when Android's linker exists (Termux), glibc otherwise;
+# architecture from uname -m. URAAM_ENGINE_DIR overrides the install location.
+set -euo pipefail
+DIR="${URAAM_ENGINE_DIR:-$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
+case "$(uname -m)" in
+    aarch64|arm64) ARCH=aarch64 ;;
+    x86_64|amd64) ARCH=x86_64 ;;
+    *) printf 'uraam-engine: unsupported architecture %s\n' "$(uname -m)" >&2; exit 2 ;;
+esac
+if [[ -e /system/bin/linker64 || -e /system/bin/linker ]] || [[ "$(uname -o 2>/dev/null || true)" == Android ]]; then
+    LIBC=bionic
+else
+    LIBC=glibc
+fi
+BINARY="$DIR/uraam-api-rs-$ARCH-$LIBC"
+if [[ ! -x "$BINARY" ]]; then
+    printf 'uraam-engine: no binary for %s %s (%s)\n' "$ARCH" "$LIBC" "$BINARY" >&2
+    exit 2
+fi
+exec "$BINARY" "$@"

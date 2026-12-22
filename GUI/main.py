@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """Optional GTK4 frontend for URAAM's read-only JSON bridge.
 
-The Bash engine remains authoritative. This first GUI milestone only displays
-device information and the installed Android user-0 package inventory.
+The Bash engine remains authoritative and is the default. The Rust JSON API
+can be selected read-only with ``URAAM_API_ENGINE=rust``; a technical
+unavailability falls back to Bash for read-only requests only, and the GUI
+shows which engine answered.
 """
 from __future__ import annotations
 
 import logging
+import os
 import signal
 import subprocess
 import threading
@@ -20,7 +23,10 @@ from bridge_process import (
     signal_process_group,
 )
 from api_protocol import (
+    ENGINE_ENV,
+    Engine,
     _bounded_error_message,
+    choose_engine,
     coalesce_pending_request,
     decode_api_response,
     device_identity,
@@ -30,6 +36,7 @@ from api_protocol import (
     package_detail_payload_matches,
     package_detail_request_is_current,
     request_is_current,
+    select_api_engine,
     take_pending_request,
 )
 
@@ -42,7 +49,25 @@ from gi.repository import Gdk, GLib, Gtk  # noqa: E402
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 API_PATH = ROOT_DIR / "uraam-api.sh"
+# The Rust bridge is opt-in; a packaged install may put it elsewhere.
+RUST_API_PATH = Path(
+    os.environ.get("URAAM_API_RUST_BIN", ROOT_DIR / "spike" / "rust-api" / "target" / "release" / "uraam-api-rs")
+)
+# The GUI is read-only: a technical unavailability may fall back to Bash, but
+# a refusal or an invalid answer never does.
+API_ENGINE = select_api_engine(
+    choose_engine(None, os.environ.get(ENGINE_ENV)),
+    rust_available=RUST_API_PATH.is_file(),
+    read_only=True,
+)
 LOGGER = logging.getLogger(__name__)
+
+
+def engine_subtitle() -> str:
+    """Which bridge answered, and why Bash was used instead."""
+    if API_ENGINE.fallback_reason:
+        return f"Bash fallback · {API_ENGINE.fallback_reason} · GTK4 frontend"
+    return f"{API_ENGINE.engine.value.title()} engine · GTK4 frontend"
 
 
 class UraamWindow(Gtk.ApplicationWindow):
@@ -333,7 +358,7 @@ class UraamWindow(Gtk.ApplicationWindow):
         self.device_card = self._make_card("Device", "Waiting for device", "Android device identity")
         self.backend_card = self._make_card("Connection", "Not detected", "ADB · Root · Shizuku")
         self.rom_card = self._make_card("System", "—", "ROM and Android version")
-        self.version_card = self._make_card("URAAM engine", "—", "Bash engine · GTK4 frontend")
+        self.version_card = self._make_card("URAAM engine", "—", engine_subtitle())
         grid.attach(self.device_card, 0, 0, 1, 1)
         grid.attach(self.backend_card, 1, 0, 1, 1)
         grid.attach(self.rom_card, 0, 1, 1, 1)
@@ -510,13 +535,19 @@ class UraamWindow(Gtk.ApplicationWindow):
         self._add_scrollable_page(details, "package-detail")
 
     def _api_call(self, command: str) -> dict[str, Any]:
-        if not API_PATH.is_file():
+        if API_ENGINE.engine is Engine.RUST:
+            command_line = [str(RUST_API_PATH), command]
+        else:
+            command_line = ["bash", str(API_PATH), command]
+        if not Path(command_line[0]).is_file() and API_ENGINE.engine is Engine.RUST:
+            raise RuntimeError(f"URAAM JSON bridge not found: {RUST_API_PATH}")
+        if API_ENGINE.engine is Engine.BASH and not API_PATH.is_file():
             raise RuntimeError(f"URAAM JSON bridge not found: {API_PATH}")
         with self._process_lock:
             if self._closing:
                 raise BridgeProcessCancelled("The read-only bridge is shutting down.")
         process = subprocess.Popen(
-            ["bash", str(API_PATH), command],
+            command_line,
             cwd=str(ROOT_DIR),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -770,7 +801,7 @@ class UraamWindow(Gtk.ApplicationWindow):
             self._replace_card(self.device_card, "Device", "No device connected", "Connect via ADB, Root or Shizuku")
             self._replace_card(self.backend_card, "Connection", "Not detected", "ADB · Root · Shizuku")
             self._replace_card(self.rom_card, "System", "—", "Waiting for device information")
-            self._replace_card(self.version_card, "URAAM engine", "—", "Bash engine · GTK4 frontend")
+            self._replace_card(self.version_card, "URAAM engine", "—", engine_subtitle())
             self._reset_package_views("No connected device; package data is not available.")
             return
         identity = (str(payload.get("backend") or "unknown"), str(payload.get("serial") or "local"))
@@ -794,7 +825,7 @@ class UraamWindow(Gtk.ApplicationWindow):
         )
         self._replace_card(
             self.version_card, "URAAM engine", display_engine_version(payload),
-            "Bash engine · GTK4 frontend"
+            engine_subtitle()
         )
 
     def _on_refresh(self, _button: Gtk.Button) -> None:

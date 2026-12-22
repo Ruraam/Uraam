@@ -180,9 +180,9 @@ re-executed because the device is offline.
 
 | Target | Unstripped | Stripped | Status |
 |---|---:|---:|---|
-| aarch64-unknown-linux-gnu (glibc) | 5 080 536 B | **660 224 B** | built, executed |
-| x86_64-unknown-linux-gnu (glibc) | 5 080 352 B | **660 224 B** | built and executed natively |
-| aarch64-linux-android (Bionic, dynamic) | 5 024 864 B | **626 872 B** | built with NDK r30 sysroot + rust-lld; an earlier production build was smoked on the S24+ and matched glibc, this one awaits the device |
+| aarch64-unknown-linux-gnu (glibc) | 5 080 528 B | **660 224 B** | built, executed |
+| x86_64-unknown-linux-gnu (glibc) | 4 982 776 B | **721 816 B** | measured natively in CI (x86_64); not reproducible in this aarch64 proot |
+| aarch64-linux-android (Bionic, dynamic) | 5 024 992 B | **626 936 B** | built with NDK r30 sysroot + rust-lld; read-only Termux smoke matched glibc |
 
 `cargo build --locked` was used for all three targets; `Cargo.lock` is
 committed and unchanged by the builds.
@@ -288,9 +288,9 @@ Plan binary sizes:
 
 | Target | Unstripped | Stripped |
 |---|---:|---:|
-| aarch64 glibc | 5 274 016 B | **791 296 B** |
-| x86_64 glibc | 5 273 936 B | **791 296 B** |
-| aarch64 Bionic dynamic | 5 217 248 B | **758 312 B** |
+| aarch64 glibc | 5 274 024 B | **791 296 B** |
+| x86_64 glibc | 5 113 072 B | **816 024 B** |
+| aarch64 Bionic dynamic | 5 217 344 B | **758 376 B** |
 
 Plan timing (median): real ADB 2 564.32 ms total, of which 2 431.93 ms ADB
 transport and 132.39 ms outside transport (process start, discovery, parsing,
@@ -364,9 +364,9 @@ the device.
 
 | Target | Unstripped | Stripped |
 |---|---:|---:|
-| aarch64 glibc | 5 448 264 B | **922 368 B** |
-| x86_64 glibc | 5 448 240 B | **922 368 B** |
-| aarch64 Bionic dynamic | 5 414 616 B | **907 888 B** |
+| aarch64 glibc | 5 448 520 B | **922 368 B** |
+| x86_64 glibc | 5 207 688 B | **893 848 B** |
+| aarch64 Bionic dynamic | 5 416 512 B | **909 552 B** |
 
 Timing (median): backup creation on the real device 1 666.12 ms total,
 1 623.38 ms ADB transport, 42.74 ms outside; restore dry-run 1 570.44 ms total,
@@ -484,9 +484,9 @@ garbage confirmation.
 
 | Target | Unstripped | Stripped | Status |
 |---|---:|---:|---|
-| aarch64 glibc | 5 366 008 B | **856 832 B** | built, executed |
-| x86_64 glibc | 5 365 904 B | **856 832 B** | built and executed natively |
-| aarch64-linux-android (Bionic, dynamic) | 5 335 960 B | **847 208 B** | built with NDK r30 sysroot + rust-lld; an earlier production build was smoked on the S24+ and matched glibc, this one awaits the device |
+| aarch64 glibc | 5 368 056 B | **856 832 B** | built, executed |
+| x86_64 glibc | 5 304 856 B | **975 768 B** | measured natively in CI (x86_64); not reproducible in this aarch64 proot |
+| aarch64-linux-android (Bionic, dynamic) | 5 344 008 B | **852 952 B** | built with NDK r30 sysroot + rust-lld; read-only Termux smoke matched glibc |
 
 Timing (median): fixture-driven hardened chain 61.02 ms (50 runs, no
 transport). The real-device split measured in step 7 (2 645.52 ms total,
@@ -514,12 +514,14 @@ the Bionic rows above are sizes only.
 
 ### Debt with named resolution
 
-| Debt | State | Resolution step |
+| Debt | State (2026-12-22) | Resolution step |
 |---|---|---|
-| A descendant holding stdout delays the reader after kill | Deadline still holds; reader detached | Revisit with the API server hardening (step 8 integration) |
-| `ENGINE_VERSION` vs `URAAM_VERSION` | Duplicated constant | Packaging (step 8) injects the version |
-| Digit-leading segment grammar difference | Reserved | Separate PR after Rom's decision |
-| `Safe-TCL-AndroidTV.json` empty apps | Reserved | Separate profile PR after Rom's decision |
+| A descendant holding stdout delays the reader after kill | Open: deadline still holds, the reader is detached; the bridge kills the process group | Revisit with the API server hardening |
+| `ENGINE_VERSION` vs `URAAM_VERSION` | Open: packaging checks equality and refuses to build on a mismatch, it does not inject yet | Packaging injects the version |
+| Digit-leading segment grammar difference | Reserved, unchanged | Separate PR after Rom's decision |
+| `Safe-TCL-AndroidTV.json` empty apps | Reserved, unchanged | Separate profile PR after Rom's decision |
+| Backup timestamp and version field | Open: UTC timestamp and 5.3.0 while Bash writes local time and 4.4.6; metadata Bash does not parse | Packaging / Bash alignment |
+| Backup carries the catalogue revision, not its hash | Open: apply binds the hash through the plan snapshot; the backup itself is revision-only | Extend the backup schema |
 
 ### Framed real test protocol
 
@@ -653,6 +655,66 @@ differentials is a temporary path passed explicitly.
 - User APK backup/restore (splits included, integrity and identity checked) is
   tracked as [#29](https://github.com/Ruraam/Uraam/issues/29) and is never an
   app-data backup.
+
+### Step 8 integration (2026-12-22)
+
+- **CLI opt-in**: the Rust binaries take the same commands as the Bash steps
+  2-7 (`uraam-api-rs`, `uraam-plan`, `uraam-backup`, `uraam-apply`); the
+  Bash engine stays the default. The GUI selects the Rust JSON bridge with
+  `URAAM_API_ENGINE=rust` (documented) and `URAAM_API_RUST_BIN` names the
+  binary. The Bash/Rust CLI parity is the existing API differential
+  (131/131 with the SHIZUKU oracle, 128/128 without).
+- **Fallback**: `select_api_engine` falls back to Bash only for a read-only
+  request when the Rust engine is technically unavailable; it raises for a
+  mutating request. A refusal, a validation error or an uncertain mutation
+  is not a fallback (the GUI is read-only and shows the error instead). The
+  GUI displays the engine and the fallback reason.
+- **Conditional policy**: refused by default (`ConditionalNotAllowed`).
+  `--allow-conditional` plus the reinforced `APPLY N CONDITIONAL` confirmation
+  accepts it, with a warning naming each package; `guaranteed` keeps the
+  ordinary `APPLY N`, `unavailable` stays refused. No catalogue or protection
+  rule is bypassed by a verdict. The Bash engine has no such policy yet: the
+  apply differential records the named divergence (Bash attempts, Rust
+  refuses).
+- **GUI**: read-only Rust bridge opt-in, engine shown from the real payload
+  (`version` field), same GTK4 window and strict decoder. No apply from the
+  GUI. The strict decoder suite (130 tests) covers invalid JSON, duplicate
+  keys, unsafe display strings and disconnected contracts, and the
+  engine-selection rules are tested in the same suite; the GTK4 smoke test
+  passes under xvfb.
+- **Packaging**: `packaging/build-engine.sh` builds the `dist` profile
+  (stripped, `--locked`) for glibc and Bionic, writes `SHA256SUMS` and
+  verifies it; it refuses when `ENGINE_VERSION` != `URAAM_VERSION`. No
+  network, token or GitHub account is needed. `packaging/uraam-engine`
+  detects architecture and glibc/Bionic and execs the matching binary.
+- **Bionic smoke of the integrated dist binaries** on the S24+ (read-only,
+  ephemeral transfer disclosed and removed): fixture refused on device,
+  `URAAM_API_FIXTURE` inert, and the API, connected device-info and apply
+  usage outputs byte-identical to glibc (`572cd343…`, `051971ed…`,
+  `ec2d864b…`).
+- **Measured** (aarch64 host, mock device): Rust API median 804 ms versus
+  Bash 1 576 ms for `device-info`; child max RSS 10 148 KiB versus
+  9 528 KiB (dominated by the Python mock device, not the engine). The Rust
+  engine payload is 3 150 184 B (Bionic, four binaries) or 3 231 392 B
+  (glibc) against 1 812 068 B for the Bash scripts, configs and GUI, before
+  runtime dependencies: Bash needs bash, jq, coreutils, adb, Python 3,
+  PyGObject and GTK4; Rust is statically linked apart from libc.
+
+### Proposed criterion to make the Rust engine the default
+
+For Rom's decision, all of:
+
+1. Command parity for steps 2-7 on the real device, with the differentials at
+   100% and zero permissive divergence.
+2. The real-device validations done for ADB, Shizuku and root (or an explicit
+   dated decision to drop one).
+3. The GUI read-only on the Rust bridge for one full release cycle without a
+   regression, then a separate decision for GUI mutations.
+4. Packaging shipped for both libcs with verified integrity and ENGINE_VERSION
+   injected.
+5. The `conditional` product policy decided, and the Bash/Rust journal format
+   unified or an explicit cross-engine reconciliation documented.
+6. One release cycle with the Rust engine opt-in and no security incident.
 
 ## Known limits
 
