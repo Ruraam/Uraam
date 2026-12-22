@@ -13,7 +13,9 @@ use uraam_api::apply::{
 };
 use uraam_api::backup::{Backup, BackupOutcome};
 use uraam_api::plan::{InventorySnapshot, PlanIdentity, PlanSnapshot};
-use uraam_api::restore::{RestorePlan, RestoreRunRequest, RestoreScript, execute_guarded};
+use uraam_api::restore::{
+    RestorePlan, RestoreRunRequest, RestoreScript, RestoreState, execute_guarded,
+};
 use uraam_api::state::DeviceInventoryState;
 
 use uraam_core::catalogue::Catalogue;
@@ -172,6 +174,7 @@ fn active_uninstalled_active_cycle_shares_one_lock_and_one_journal() {
         script.state().package_state(&id("com.example.a")),
         uraam_api::state::PackageState::UninstalledForUser
     );
+    let observed = script.state().clone();
     let report = execute_guarded(
         RestoreRunRequest {
             plan: &restore_plan,
@@ -183,6 +186,13 @@ fn active_uninstalled_active_cycle_shares_one_lock_and_one_journal() {
             backup_path: "backup.json",
             backup_sha256: None,
             reconcile: None,
+            confirmation: "RESTORE 1",
+        },
+        || {
+            Ok(RestoreState {
+                identity: identity.clone(),
+                inventory: observed.clone(),
+            })
         },
         &mut script,
     )

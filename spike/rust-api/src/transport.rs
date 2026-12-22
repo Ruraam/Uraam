@@ -243,6 +243,7 @@ impl ReadCommand {
 pub enum DeviceCommand {
     Read(ReadCommand),
     Apply(crate::apply::RevalidatedOperation),
+    Restore(crate::restore::RevalidatedRestoreOperation),
 }
 
 impl DeviceCommand {
@@ -262,11 +263,11 @@ impl DeviceCommand {
         Self::Read(ReadCommand::PackageDump(package))
     }
 
-    /// The read command, if this is not an apply.
+    /// The read command, if this is not a mutation.
     pub fn as_read(&self) -> Option<&ReadCommand> {
         match self {
             DeviceCommand::Read(command) => Some(command),
-            DeviceCommand::Apply(_) => None,
+            DeviceCommand::Apply(_) | DeviceCommand::Restore(_) => None,
         }
     }
 

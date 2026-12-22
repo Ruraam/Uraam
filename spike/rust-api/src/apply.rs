@@ -30,6 +30,7 @@ use uraam_core::policy::{PackageVerdict, classify};
 use uraam_core::protection::Protection;
 
 use crate::backup::{Backup, BackupState, IntegrityState};
+use crate::mutation::MutationSummary;
 use crate::plan::{
     InventorySnapshot, Plan, PlanAction, PlanIdentity, PlanSnapshot, PlanState, StaleReason,
 };
@@ -244,6 +245,30 @@ impl ApplyReport {
         &self.journal_final
     }
 
+    /// Name every package by what is known about its device mutation.
+    pub fn mutation_summary(&self) -> MutationSummary {
+        let mut summary = MutationSummary::default();
+        if self.simulated {
+            return summary;
+        }
+        for entry in &self.entries {
+            let package = entry.package.as_str().to_owned();
+            match &entry.state {
+                ApplyEntryState::Applied => summary.confirmed.push(package),
+                ApplyEntryState::Uncertain { reason } => match reason.as_str() {
+                    // No command was sent: the journal write failed first.
+                    "JOURNAL_WRITE_FAILED" => {}
+                    // The engine could not observe or record the result.
+                    "STATE_READ_FAILED" | "JOURNAL_CLEAR_FAILED" => summary.uncertain.push(package),
+                    // A command was sent and the outcome is not proven.
+                    _ => summary.potential.push(package),
+                },
+                ApplyEntryState::NotAttempted { .. } => {}
+            }
+        }
+        summary
+    }
+
     pub fn to_json(&self) -> Value {
         let count = |class: &str| {
             self.entries
@@ -262,7 +287,7 @@ impl ApplyReport {
             "status": "ok",
             "schema": APPLY_REPORT_SCHEMA,
             "simulated": self.simulated,
-            "device_mutated": !self.simulated && !self.cancelled,
+            "device_mutation": self.mutation_summary().to_json(),
             "cancelled": self.cancelled,
             "confirmation": self.confirmation,
             "catalogue": {
@@ -2041,7 +2066,7 @@ mod tests {
         .unwrap();
         let value = report.to_json();
         assert_eq!(value["simulated"], false);
-        assert_eq!(value["device_mutated"], true);
+        assert_eq!(value["device_mutation"]["status"], "confirmed");
 
         let mut transport = RealLike(scripted());
         let report = apply(
@@ -2052,7 +2077,7 @@ mod tests {
         .unwrap();
         let value = report.to_json();
         assert_eq!(value["simulated"], false);
-        assert_eq!(value["device_mutated"], false);
+        assert_eq!(value["device_mutation"]["status"], "none");
     }
 
     #[test]
@@ -2071,7 +2096,7 @@ mod tests {
         .unwrap()
         .to_json();
         assert_eq!(value["simulated"], true);
-        assert_eq!(value["device_mutated"], false);
+        assert_eq!(value["device_mutation"]["status"], "none");
 
         // Real partial apply (a applied, b timed out): the device was mutated.
         let partial_journal = dir.path().join("journal-partial.json");
@@ -2097,7 +2122,16 @@ mod tests {
         assert_eq!(value["summary"]["applied"], 1);
         assert_eq!(value["summary"]["uncertain"], 1);
         assert_eq!(value["simulated"], false);
-        assert_eq!(value["device_mutated"], true);
+        // One mutation is confirmed, one is only potential: both are named.
+        assert_eq!(value["device_mutation"]["status"], "potential");
+        assert_eq!(
+            value["device_mutation"]["confirmed"],
+            json!(["com.example.a"])
+        );
+        assert_eq!(
+            value["device_mutation"]["potential"],
+            json!(["com.example.b"])
+        );
 
         // Real uncertain on the very first operation: the mutation may have
         // happened, so it is never reported as a certain absence.
@@ -2123,7 +2157,12 @@ mod tests {
         .to_json();
         assert_eq!(value["entries"][0]["state"], "UNCERTAIN");
         assert_eq!(value["simulated"], false);
-        assert_eq!(value["device_mutated"], true);
+        // Never a certain absence of mutation.
+        assert_eq!(value["device_mutation"]["status"], "potential");
+        assert_eq!(
+            value["device_mutation"]["potential"],
+            json!(["com.example.a"])
+        );
 
         // Simulated uncertain: still no real device mutation.
         let mut transport = SimulatedApplyTransport::new(inventory.clone())
@@ -2136,7 +2175,7 @@ mod tests {
         .unwrap()
         .to_json();
         assert_eq!(value["simulated"], true);
-        assert_eq!(value["device_mutated"], false);
+        assert_eq!(value["device_mutation"]["status"], "none");
     }
 
     #[test]

@@ -16,6 +16,7 @@ pub mod contract;
 pub mod device;
 pub mod fixture;
 pub mod limits;
+pub mod mutation;
 pub mod package_info;
 pub mod plan;
 pub mod restore;

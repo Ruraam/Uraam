@@ -18,15 +18,19 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::{Value, json};
 
 use uraam_api::api::{ApiOutput, Body, read_identity, read_package_list};
+use uraam_api::apply::ApplyError;
 use uraam_api::backup::{Backup, BackupOutcome};
 use uraam_api::contract::{EXIT_BACKEND, EXIT_DEVICE, EXIT_ENGINE, EXIT_USAGE, error_body};
 use uraam_api::limits::Limits;
 use uraam_api::plan::PlanIdentity;
 use uraam_api::restore::{
-    MAX_SCRIPT_BYTES, RestorePlan, RestorePlanError, RestoreScript, execute_simulated,
+    MAX_SCRIPT_BYTES, RestorePlan, RestorePlanError, RestoreRunRequest, RestoreScript,
+    RestoreState, execute_guarded, execute_simulated,
 };
 use uraam_api::session::ActiveTransport;
+use uraam_api::state::DeviceInventoryState;
 use uraam_api::transport::{DeviceProperty, PackageListMode, Session};
+use uraam_api::transport_adb::AdbRestoreTransport;
 
 use uraam_api::catalogue_source::CatalogueSource;
 use uraam_core::catalogue::Catalogue;
@@ -59,6 +63,10 @@ struct Options {
     catalogue: Option<String>,
     manifest: Option<String>,
     allow_unpinned: Option<String>,
+    confirm: Option<String>,
+    journal: Option<String>,
+    lock: Option<String>,
+    reconcile: Option<String>,
 }
 
 fn main() -> ExitCode {
@@ -96,6 +104,10 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
         catalogue: None,
         manifest: None,
         allow_unpinned: None,
+        confirm: None,
+        journal: None,
+        lock: None,
+        reconcile: None,
     };
     let mut index = 0;
     while index < args.len() {
@@ -114,6 +126,10 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
                 options.allow_unpinned =
                     Some(next_value(args, &mut index, "--allow-unpinned-catalogue")?)
             }
+            "--confirm" => options.confirm = Some(next_value(args, &mut index, "--confirm")?),
+            "--journal" => options.journal = Some(next_value(args, &mut index, "--journal")?),
+            "--lock" => options.lock = Some(next_value(args, &mut index, "--lock")?),
+            "--reconcile" => options.reconcile = Some(next_value(args, &mut index, "--reconcile")?),
             "--adb" => options.adb = true,
             "--allow-legacy" => options.allow_legacy = true,
             other if other.starts_with("--") => {
@@ -129,9 +145,12 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
         index += 1;
     }
     if options.mode.is_empty() {
-        return Err("a mode is required: create, plan or simulate".to_owned());
+        return Err("a mode is required: create, plan, simulate or guarded".to_owned());
     }
-    if !matches!(options.mode.as_str(), "create" | "plan" | "simulate") {
+    if !matches!(
+        options.mode.as_str(),
+        "create" | "plan" | "simulate" | "guarded"
+    ) {
         return Err(format!("unknown mode: {}", options.mode));
     }
     if options.fixture.is_some() && options.adb {
@@ -141,10 +160,21 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
         return Err("--catalogue is required".to_owned());
     }
     if options.mode != "create" && options.backup.is_none() {
-        return Err("--backup is required for plan and simulate".to_owned());
+        return Err("--backup is required for plan, simulate and guarded".to_owned());
     }
     if options.mode == "simulate" && options.script.is_none() {
         return Err("--script is required for simulate".to_owned());
+    }
+    if options.mode == "guarded" {
+        if options.confirm.is_none() {
+            return Err("--confirm is required for guarded".to_owned());
+        }
+        if !options.adb && options.fixture.is_none() {
+            return Err("guarded needs --adb or --fixture".to_owned());
+        }
+        if options.fixture.is_some() && options.script.is_none() {
+            return Err("--script is required for guarded with a fixture".to_owned());
+        }
     }
     Ok(options)
 }
@@ -220,6 +250,15 @@ fn run(options: &Options) -> Result<(i32, Value), Failure> {
                 &active_packages,
                 catalogue,
                 true,
+            ),
+            "guarded" => guarded(
+                options,
+                &active,
+                &plan_identity,
+                &all,
+                &active_packages,
+                catalogue,
+                source.sha256(),
             ),
             _ => unreachable!("validated"),
         }
@@ -325,6 +364,11 @@ fn plan(
     if !simulate {
         return Ok((0, restore.to_json()));
     }
+    let mut script = read_restore_script(options)?;
+    Ok((0, execute_simulated(&restore, &mut script).to_json()))
+}
+
+fn read_restore_script(options: &Options) -> Result<RestoreScript, Failure> {
     let script_path = options.script.as_deref().expect("checked");
     let metadata = std::fs::metadata(script_path)
         .map_err(|error| Failure::new(EXIT_DEVICE, format!("cannot read script: {error}")))?;
@@ -335,9 +379,118 @@ fn plan(
         .map_err(|error| Failure::new(EXIT_DEVICE, format!("cannot read script: {error}")))?;
     let value: Value = serde_json::from_str(&text)
         .map_err(|error| Failure::new(EXIT_DEVICE, format!("invalid script JSON: {error}")))?;
-    let mut script = RestoreScript::from_json(&value)
-        .map_err(|error| Failure::new(EXIT_USAGE, error.to_string()))?;
-    Ok((0, execute_simulated(&restore, &mut script).to_json()))
+    RestoreScript::from_json(&value).map_err(|error| Failure::new(EXIT_USAGE, error.to_string()))
+}
+
+fn guarded(
+    options: &Options,
+    active: &ActiveTransport,
+    identity: &PlanIdentity,
+    all: &InstalledPackages,
+    active_packages: &InstalledPackages,
+    catalogue: &Catalogue,
+    catalogue_sha256: &str,
+) -> Result<(i32, Value), Failure> {
+    let path = options.backup.as_deref().expect("checked");
+    let backup = Backup::read(Path::new(path))
+        .map_err(|error| Failure::new(EXIT_DEVICE, format!("cannot read backup: {error}")))?;
+    let restore = match RestorePlan::build(
+        &backup,
+        identity,
+        all,
+        active_packages,
+        catalogue,
+        Protection::URAAM,
+        options.allow_legacy,
+    ) {
+        Ok(restore) => restore,
+        Err(RestorePlanError::Stale(reasons)) => {
+            return Ok((
+                1,
+                json!({
+                    "status": "stale",
+                    "reasons": reasons.iter().map(|reason| reason.as_str()).collect::<Vec<_>>()
+                }),
+            ));
+        }
+        Err(RestorePlanError::LegacyUnverified) => {
+            return Ok((
+                1,
+                json!({
+                    "status": "legacy_unverified",
+                    "message": "Backup has no identity or integrity metadata; pass --allow-legacy to plan from it."
+                }),
+            ));
+        }
+        Err(RestorePlanError::Script(message)) => {
+            return Err(Failure::new(EXIT_USAGE, message));
+        }
+    };
+    let journal = options
+        .journal
+        .clone()
+        .unwrap_or_else(|| "Logs/debloat/active-operation.json".to_owned());
+    let lock = options
+        .lock
+        .clone()
+        .unwrap_or_else(|| "Logs/debloat/apply.lock".to_owned());
+    let request = RestoreRunRequest {
+        plan: &restore,
+        lock_path: Path::new(&lock),
+        journal_path: Path::new(&journal),
+        identity,
+        catalogue_revision: catalogue.revision(),
+        catalogue_sha256,
+        backup_path: path,
+        backup_sha256: backup
+            .document
+            .pointer("/integrity/value")
+            .and_then(Value::as_str),
+        reconcile: options.reconcile.as_deref(),
+        confirmation: options.confirm.as_deref().expect("checked"),
+    };
+    let limits = Limits::from_env();
+    let refresh = || -> Result<RestoreState, ApplyError> {
+        let session = Session::new(active.transport());
+        let backend = session
+            .backend()
+            .filter(|backend| backend.available)
+            .ok_or_else(|| ApplyError::StateRefresh("no active backend".to_owned()))?;
+        let identity =
+            read_identity(&session).map_err(|output| ApplyError::StateRefresh(output.render()))?;
+        let all = read_package_list(&session, PackageListMode::AllIncludingUninstalled, &limits)
+            .map_err(|output| ApplyError::StateRefresh(output.render()))?;
+        let active = read_package_list(&session, PackageListMode::All, &limits)
+            .map_err(|output| ApplyError::StateRefresh(output.render()))?;
+        let disabled = read_package_list(&session, PackageListMode::Disabled, &limits)
+            .map_err(|output| ApplyError::StateRefresh(output.render()))?;
+        Ok(RestoreState {
+            identity: PlanIdentity::from_parts(backend, &identity),
+            inventory: DeviceInventoryState {
+                all,
+                active,
+                disabled,
+            },
+        })
+    };
+    let report = match active {
+        ActiveTransport::Adb(adb) => {
+            if options.script.is_some() {
+                return Err(Failure::new(
+                    EXIT_USAGE,
+                    "--script is only for the simulated transport",
+                ));
+            }
+            let mut transport = AdbRestoreTransport::new(adb);
+            execute_guarded(request, refresh, &mut transport)
+        }
+        _ => {
+            let mut script = read_restore_script(options)?;
+            execute_guarded(request, refresh, &mut script)
+        }
+    }
+    .map_err(|error| Failure::new(error.code(), error.to_string()))?;
+    Ok((0, report.to_json()))
 }
 
 fn api_failure(output: ApiOutput) -> Failure {

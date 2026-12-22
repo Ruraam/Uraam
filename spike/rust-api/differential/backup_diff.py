@@ -289,6 +289,35 @@ uraam_restore
         result = self.rust(*args)
         return result, (json.loads(result.stdout) if result.stdout.strip() else {})
 
+    def rust_guarded(
+        self, backup: Path, script: dict, total: int, name="guarded", fresh=True
+    ):
+        script_path = self.root / f"{name}-script.json"
+        script_path.write_text(json.dumps(script), encoding="utf-8")
+        journal = self.root / f"{name}-journal.json"
+        lock = self.root / f"{name}.lock"
+        if fresh:
+            for stale in (journal, lock):
+                stale.unlink(missing_ok=True)
+        result = self.rust(
+            "guarded",
+            "--backup",
+            str(backup),
+            "--fixture",
+            str(self.fixture),
+            "--catalogue",
+            str(self.catalogue),
+            "--script",
+            str(script_path),
+            "--confirm",
+            f"RESTORE {total}",
+            "--journal",
+            str(journal),
+            "--lock",
+            str(lock),
+        )
+        return result, (json.loads(result.stdout) if result.stdout.strip() else {})
+
     def rust_simulate(self, backup: Path, script: dict, allow_legacy=False):
         script_path = self.root / "script.json"
         script_path.write_text(json.dumps(script), encoding="utf-8")
@@ -366,6 +395,7 @@ def main() -> int:
         _, body = workspace.rust_plan(output)
         rust_operations = [operation["package"] for operation in body.get("operations", [])]
         _, attempts = workspace.bash_restore(output)
+        normal_attempts = attempts
         if attempts != rust_operations:
             failures.append(f"normal restore: bash attempts {attempts} != rust operations {rust_operations}")
         else:
@@ -448,6 +478,81 @@ def main() -> int:
             failures.append(f"timeout parity: bash {attempts} rust {counts} stopped={report.get('stopped')}")
         else:
             print(f"timeout parity: bash attempted {attempts}, rust {counts}, stopped TIMEOUT")
+
+        # G. Guarded restore through the real binary: same attempts as Bash,
+        # durable journal, and a timeout leaves a blocking uncertain journal.
+        fixture_document = json.loads(workspace.fixture.read_text(encoding="utf-8"))
+        # The guarded read refreshes all three inventories; the earlier cases
+        # never needed the disabled one.
+        fixture_document.setdefault("responses", {})[
+            "pm list packages -d --user 0"
+        ] = {"stdout": ""}
+        workspace.fixture.write_text(json.dumps(fixture_document), encoding="utf-8")
+
+        def listed(key):
+            stdout = (
+                fixture_document.get("responses", {}).get(key, {}).get("stdout", "")
+            )
+            return [
+                line.removeprefix("package:")
+                for line in stdout.splitlines()
+                if line.startswith("package:")
+            ]
+
+        initial = {
+            "all": listed("pm list packages -u --user 0"),
+            "active": listed("pm list packages --user 0"),
+            "disabled": listed("pm list packages -d --user 0"),
+        }
+        success_script = {
+            "initial": initial,
+            "responses": {package: [{"result": "success"}] for package in rust_operations},
+        }
+        guarded, guarded_report = workspace.rust_guarded(
+            output, success_script, len(rust_operations)
+        )
+        guarded_attempts = [
+            entry["package"]
+            for entry in guarded_report.get("entries", [])
+            if entry.get("state") == "RESTORED"
+        ]
+        if (
+            guarded.returncode != 0
+            or guarded_attempts != normal_attempts
+            or guarded_report.get("journal_final") != "cleared"
+        ):
+            failures.append(
+                f"guarded restore: bash {normal_attempts} rust {guarded_attempts} "
+                f"journal {guarded_report.get('journal_final')} rc {guarded.returncode}"
+            )
+        else:
+            print(
+                f"guarded restore parity: bash {normal_attempts} rust {guarded_attempts} "
+                "journal cleared"
+            )
+
+        timeout_script = {
+            "initial": initial,
+            "responses": {rust_operations[0]: [{"result": "timeout"}]},
+        }
+        _, timeout_report = workspace.rust_guarded(
+            output, timeout_script, len(rust_operations), name="guarded-timeout"
+        )
+        blocked, blocked_report = workspace.rust_guarded(
+            output, success_script, len(rust_operations), name="guarded-timeout", fresh=False
+        )
+        if (
+            timeout_report.get("stopped") != "TIMEOUT"
+            or timeout_report.get("journal_final") != "uncertain"
+            or blocked.returncode != 5
+        ):
+            failures.append(
+                f"guarded timeout: stopped {timeout_report.get('stopped')} "
+                f"journal {timeout_report.get('journal_final')} "
+                f"restart rc {blocked.returncode} {blocked_report.get('error')}"
+            )
+        else:
+            print("guarded timeout: uncertain journal blocks the restart")
 
     print("== backup/restore differential ==")
     print(f"failures: {len(failures)}")

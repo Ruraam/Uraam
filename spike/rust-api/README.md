@@ -173,14 +173,15 @@ python3 differential/api_diff.py
 
 Release profile: Cargo defaults (opt-level 3, no LTO, 16 codegen units,
 panic=unwind, no strip). Sizes are `llvm-strip-19` on copies of the default
-(production) build; the read-only Termux smoke used the fixture build, which
-differs only by the opt-in simulation surface.
+(production) build. The latest read-only Termux smoke ran that production
+build on the S24+ (fixture refused on the device, environment variable
+without effect, outputs identical to glibc).
 
 | Target | Unstripped | Stripped | Status |
 |---|---:|---:|---|
-| aarch64-unknown-linux-gnu (glibc) | 5 076 840 B | **660 224 B** | built, executed |
-| x86_64-unknown-linux-gnu (glibc) | 5 076 704 B | **660 224 B** | built and executed natively |
-| aarch64-linux-android (Bionic, dynamic) | 5 015 120 B | **621 560 B** | built with NDK r30 sysroot + rust-lld; read-only Termux smoke matched glibc |
+| aarch64-unknown-linux-gnu (glibc) | 5 078 704 B | **660 224 B** | built, executed |
+| x86_64-unknown-linux-gnu (glibc) | 5 078 528 B | **660 224 B** | built and executed natively |
+| aarch64-linux-android (Bionic, dynamic) | 5 021 272 B | **624 312 B** | built with NDK r30 sysroot + rust-lld; production smoke on the S24+ matched glibc |
 
 `cargo build --locked` was used for all three targets; `Cargo.lock` is
 committed and unchanged by the builds.
@@ -286,17 +287,17 @@ Plan binary sizes:
 
 | Target | Unstripped | Stripped |
 |---|---:|---:|
-| aarch64 glibc | 5 265 632 B | **791 296 B** |
-| x86_64 glibc | 5 265 528 B | **791 296 B** |
-| aarch64 Bionic dynamic | 5 188 848 B | **739 200 B** |
+| aarch64 glibc | 5 267 592 B | **791 296 B** |
+| x86_64 glibc | 5 267 400 B | **791 296 B** |
+| aarch64 Bionic dynamic | 5 195 504 B | **742 400 B** |
 
 Plan timing (median): real ADB 2 564.32 ms total, of which 2 431.93 ms ADB
 transport and 132.39 ms outside transport (process start, discovery, parsing,
 plan), 15 runs; 121.92 ms on the same inventory as a fixture with no transport,
 100 runs. The earlier Bionic plan build was smoked in Termux and matched
 glibc on the normalized plan (SHA-256 identical, ephemeral transfer removed
-and its absence verified); the latest read-only smoke covered the API and
-apply binaries, not the plan binary.
+and its absence verified); the production smoke covered the API and apply
+binaries, not the plan binary.
 
 ## Backup and restore (step 6)
 
@@ -362,9 +363,9 @@ the device.
 
 | Target | Unstripped | Stripped |
 |---|---:|---:|
-| aarch64 glibc | 5 284 144 B | **791 296 B** |
-| x86_64 glibc | 5 284 136 B | **791 296 B** |
-| aarch64 Bionic dynamic | 5 262 976 B | **791 560 B** |
+| aarch64 glibc | 5 441 872 B | **922 368 B** |
+| x86_64 glibc | 5 441 792 B | **922 368 B** |
+| aarch64 Bionic dynamic | 5 390 920 B | **890 784 B** |
 
 Timing (median): backup creation on the real device 1 666.12 ms total,
 1 623.38 ms ADB transport, 42.74 ms outside; restore dry-run 1 570.44 ms total,
@@ -406,14 +407,30 @@ report lists every package as `APPLIED`, `UNCERTAIN` or `NOT_ATTEMPTED`.
 (`restore::execute_guarded`) takes the *same* exclusive lock as apply,
 refuses a pending `started`/`uncertain` journal, and acknowledges it only with
 `--reconcile <package>` after checking the package name, the journal identity
-and the observed package state; history is appended, never truncated. Each
-restore operation writes a `started` event (`action: restore_existing`, before
-state), then verifies the package is exactly `ACTIVE` before `cleared`, or
-leaves `uncertain` and stops on timeout, truncation, failure or mismatch.
-Acknowledging a journal is its own step: the same invocation does not start a
-new mutation. The native cycle `ACTIVE → UNINSTALLED_FOR_USER → ACTIVE` is an
-integration test on one lock and one journal, and failure injections are
-covered. The transport is still simulated: no real restore is implemented.
+and the observed package state; history is appended, never truncated. Under
+the lock it re-reads identity and inventory, refuses a changed identity or a
+package that is now active/absent, and requires the exact `RESTORE N`
+confirmation. Each operation writes a `started` event (`action:
+restore_existing`, before state, catalogue identity, plan hash, backup
+reference), goes through the typed `RestoreTransport`, then verifies the
+package is exactly `ACTIVE` before `cleared`, or leaves `uncertain` and stops
+on timeout, disconnection, truncation, failure or mismatch. Acknowledging a
+journal is its own step: the same invocation does not start a new mutation.
+
+`DeviceCommand::Restore(RevalidatedRestoreOperation)` is the only restore
+mutation: a private-field token, no `Shell(String)`, and `as_read()` is `None`.
+`AdbRestoreTransport` is the only real implementation; `RestoreScript` is the
+only simulated one, and the apply simulator has no `RestoreTransport`
+implementation (nor the restore simulator an `ApplyTransport` one), so each
+transport can only receive its own typed command. `uraam-backup guarded`
+exposes the chain with `--confirm`, `--journal`, `--lock`, `--reconcile`, and
+`--adb` or `--fixture`/`--script`.
+
+The native cycle `ACTIVE → UNINSTALLED_FOR_USER → ACTIVE` is an integration
+test on one lock and one journal; the Bash/Rust differential (`backup_diff.py`)
+compares the guarded restore attempts with the Bash restore and proves that a
+timeout leaves an uncertain journal that blocks the restart. A real restore is
+not executed: it needs Rom's Go on `PROTOCOL-real-cycle.md`.
 
 **Journal and recovery (hardened after the step-7 audit).**
 
@@ -449,9 +466,9 @@ garbage confirmation.
 
 | Target | Unstripped | Stripped | Status |
 |---|---:|---:|---|
-| aarch64 glibc | 5 349 664 B | **856 832 B** | built, executed |
-| x86_64 glibc | 5 349 560 B | **856 832 B** | built and executed natively |
-| aarch64 Bionic dynamic | 5 283 968 B | **813 096 B** | built with NDK r30 sysroot + rust-lld; read-only Termux smoke matched glibc |
+| aarch64 glibc | 5 352 320 B | **856 832 B** | built, executed |
+| x86_64 glibc | 5 352 152 B | **856 832 B** | built and executed natively |
+| aarch64 Bionic dynamic | 5 294 192 B | **819 456 B** | built with NDK r30 sysroot + rust-lld; production smoke on the S24+ matched glibc |
 
 Timing (median): fixture-driven hardened chain 61.02 ms (50 runs, no
 transport). The real-device split measured in step 7 (2 645.52 ms total,
@@ -570,12 +587,37 @@ interleave with an apply. A real restore must acquire `Logs/debloat/apply.lock`
 and refuse while the journal is `started`/`uncertain`; the Rust restore
 executor is still simulated and mutates nothing.
 
+**Mutation traceability.** Reports carry `device_mutation` instead of a single
+boolean: `status` is `none`, `confirmed`, `potential` or `uncertain`, plus the
+package lists `confirmed`, `potential` and `uncertain`. A simulated transport
+is always `none`; a verified applied package is `confirmed`; a sent command
+whose outcome is unproven is `potential`; a result the engine could not observe
+or record is `uncertain`. A partial apply names both what is confirmed and what
+is not. `potential` and `uncertain` are never a certain absence of mutation.
+
 **Catalogue isolation.** A catalogue is only ever loaded from an explicit
 `--catalogue PATH` (plus `--manifest`): no environment variable, no default
 path, no hidden option. Source-scan tests assert that the only catalogue-like
 option literal is `--catalogue`, that no `env::var` names a catalogue, and that
 no catalogue path is compiled in. The test catalogue used by the
 differentials is a temporary path passed explicitly.
+
+### Restore preparation and coexistence (2026-12-22)
+
+- Restore transport prepared as above (typed command, real ADB transport,
+  simulated transport, guarded CLI); no real restore was executed.
+- **Bash/Rust coexistence**: both engines take the same
+  `Logs/debloat/apply.lock` (flock), proven in both directions in
+  `tests/cross_engine_lock.rs` against the real Bash `acquire_apply_lock`; and
+  neither can read the other's journal format, so each refuses a pending one
+  (Rust reports `uncertain`; Bash refuses it as invalid and keeps the file).
+  PR #27 brings the Bash restore and APK installer under the same lock.
+- **An approved catalogue cannot unprotect**: `tests/catalogue_protections.rs`
+  shows protected, single-segment, Unsafe and unknown packages stay blocked in
+  classification, planning and restore even when the approved catalogue marks
+  them removable; only a normal safe package becomes selectable. Approval
+  authorizes data, never a relaxation.
+- The real full-cycle protocol is `PROTOCOL-real-cycle.md`, prepared for Rom.
 
 ## Known limits
 
@@ -634,6 +676,13 @@ differentials is a temporary path passed explicitly.
   lock, but not the journal format: each refuses a pending journal written by
   the other (fail-closed) and reconciliation is engine-specific. Unifying the
   format is a separate design decision.
+- The lock is advisory: a participant that does not take it is not excluded.
+  PR #27 fixes the two remaining Bash participants (restore, APK installer).
+- A real restore transport exists but has not been executed; the guarded
+  restore is only simulated. The Bionic production smoke covered the API and
+  apply binaries, not plan/backup.
+- Application data is not backed up: only package state is restored, and no
+  data-recovery promise is made.
 - SIGKILL resilience is demonstrated; durability under a real power loss is
   not (the fsync order is the argument, a container cannot cut power).
 - CI: `.github/workflows/rust-api-spike.yml` runs the glibc tests and the

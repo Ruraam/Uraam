@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use crate::apply::{ApplyResponse, ApplyTransport, RevalidatedOperation};
 use crate::contract::ENGINE_VERSION;
 use crate::limits::{CommandOutput, Limits, limit_or_default};
+use crate::restore::{RestoreTransport, RevalidatedRestoreOperation};
 use crate::state::DeviceInventoryState;
 use crate::transport::{
     Backend, DeviceCommand, PackageListMode, ReadCommand, Transport, TransportError, TransportKind,
@@ -34,7 +35,7 @@ const MAX_TIMEOUT_SECONDS: usize = 30;
 const ADB_DISCOVERY_BYTES: usize = 64 * 1024;
 const ADB_STATE_BYTES: usize = 4 * 1024;
 const GETPROP_BYTES: usize = 64 * 1024;
-const APPLY_BYTES: usize = 64 * 1024;
+const MUTATION_BYTES: usize = 64 * 1024;
 
 /// A connected ADB transport.
 pub struct AdbTransport {
@@ -124,12 +125,13 @@ impl Transport for AdbTransport {
     }
 
     fn run(&self, command: &DeviceCommand) -> Result<CommandOutput, TransportError> {
-        // Two shapes only: a closed read command, or the single typed apply
-        // operation that carries a RevalidatedOperation. There is no
+        // Three shapes only: a closed read command, or one of the two typed
+        // mutations that carry a revalidated operation. There is no
         // `Shell(String)` and no other mutating variant.
         let (argv, byte_limit) = match command {
             DeviceCommand::Read(read) => (read.shell_argv(), self.byte_limit(read)),
-            DeviceCommand::Apply(operation) => (operation.shell_argv(), APPLY_BYTES),
+            DeviceCommand::Apply(operation) => (operation.shell_argv(), MUTATION_BYTES),
+            DeviceCommand::Restore(operation) => (operation.shell_argv(), MUTATION_BYTES),
         };
         let mut args = vec!["-s".to_owned(), self.serial.clone(), "shell".to_owned()];
         args.extend(argv);
@@ -297,6 +299,56 @@ impl ApplyTransport for AdbApplyTransport<'_> {
 
     fn apply(&self, operation: &RevalidatedOperation) -> ApplyResponse {
         match self.adb.run(&DeviceCommand::Apply(operation.clone())) {
+            Ok(output) if output.status == 0 => ApplyResponse::Success,
+            Ok(output) => ApplyResponse::Failure {
+                status: output.status,
+                message: output.stdout,
+            },
+            Err(TransportError::Timeout) => ApplyResponse::Timeout,
+            Err(_) => ApplyResponse::Disconnected,
+        }
+    }
+
+    fn state(&self) -> Result<DeviceInventoryState, TransportError> {
+        Ok(DeviceInventoryState {
+            all: self.read_inventory(PackageListMode::AllIncludingUninstalled)?,
+            active: self.read_inventory(PackageListMode::All)?,
+            disabled: self.read_inventory(PackageListMode::Disabled)?,
+        })
+    }
+}
+
+/// Real restore transport over the ADB connection.
+///
+/// The only implementation outside the simulator. It accepts nothing but a
+/// [`RevalidatedRestoreOperation`] and runs the same fixed `adb` program.
+pub struct AdbRestoreTransport<'a> {
+    adb: &'a AdbTransport,
+}
+
+impl<'a> AdbRestoreTransport<'a> {
+    pub fn new(adb: &'a AdbTransport) -> Self {
+        Self { adb }
+    }
+
+    fn read_inventory(&self, mode: PackageListMode) -> Result<InstalledPackages, TransportError> {
+        let output = self.adb.run(&DeviceCommand::list_packages(mode))?;
+        let allow_empty = matches!(
+            mode,
+            PackageListMode::System | PackageListMode::User | PackageListMode::Disabled
+        );
+        InstalledPackages::parse_pm_output(&output.stdout, allow_empty)
+            .map_err(|_| TransportError::Unavailable)
+    }
+}
+
+impl RestoreTransport for AdbRestoreTransport<'_> {
+    fn is_simulated(&self) -> bool {
+        false
+    }
+
+    fn restore(&mut self, operation: &RevalidatedRestoreOperation) -> ApplyResponse {
+        match self.adb.run(&DeviceCommand::Restore(operation.clone())) {
             Ok(output) if output.status == 0 => ApplyResponse::Success,
             Ok(output) => ApplyResponse::Failure {
                 status: output.status,
