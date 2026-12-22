@@ -1455,6 +1455,11 @@ uraam_backup() {
     pause
 }
 
+# Absolute device path with no shell metacharacter, safe as one argument.
+valid_device_path() {
+    [[ "$1" =~ ^(/[A-Za-z0-9._~+=,@%-]+)+$ ]]
+}
+
 uraam_restore() {
     show_logo
     msg "${BLUE}=========================================${NC}"
@@ -1506,9 +1511,57 @@ uraam_restore() {
         warn "Device model, OEM or ROM identity changed while acquiring the apply lock; no package restored."
         return 1
     fi
+    local code_path reversibility
     for pkg in "${PACKAGES[@]}"; do
         printf '%s: ' "$pkg"
+        # Presence in the inventory is not proof: install-existing only works
+        # while the APK code still exists. Refuse a package whose code is gone
+        # instead of sending a command that must fail.
+        # Run the dump directly (not in a command substitution) so the
+        # timeout flag stays in this shell.
+        if ! run_device_bounded dumpsys package "$pkg" >"$output_file" 2>&1; then
+            if (( DEVICE_COMMAND_TIMED_OUT )); then
+                warn "Code check timed out; stopping the batch. Inspect the device before retrying."
+                ((failed+=1))
+                break
+            fi
+            if ! backend_is_available; then
+                warn "Backend disconnected during the code check; stopping the batch."
+                ((failed+=1))
+                break
+            fi
+            err "not restored: CODE_CHECK_FAILED"
+            ((failed+=1))
+            continue
+        fi
+        code_path="$(sed -n 's/^[[:space:]]*codePath=//p' "$output_file" | head -1)"
+        if [[ -z "$code_path" ]]; then
+            err "not restored: APK_MISSING (no code path recorded)"
+            ((failed+=1))
+            continue
+        fi
+        if ! valid_device_path "$code_path"; then
+            err "not restored: INVALID_CODE_PATH"
+            ((failed+=1))
+            continue
+        fi
+        if ! run_device_bounded test -e "$code_path" >/dev/null 2>&1; then
+            if (( DEVICE_COMMAND_TIMED_OUT )); then
+                warn "Code check timed out; stopping the batch. Inspect the device before retrying."
+                ((failed+=1))
+                break
+            fi
+            err "not restored: APK_MISSING ($code_path)"
+            ((failed+=1))
+            continue
+        fi
+        case "$code_path" in
+            /system/*|/system_ext/*|/product/*|/vendor/*|/odm/*|/apex/*|/cust/*|/my_*/*)
+                reversibility="read-only code" ;;
+            *) reversibility="writable code" ;;
+        esac
         if run_device_bounded pm install-existing --user 0 "$pkg" >"$output_file" 2>&1; then
+            ok "restored ($reversibility)"
             ok "restored"
             ((success+=1))
         else

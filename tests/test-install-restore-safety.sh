@@ -23,6 +23,19 @@ case "$*" in
     '-s TEST-SERIAL get-state') printf 'device\n' ;;
     '-s TEST-SERIAL shell pm list packages --user 0')
         printf 'package:com.example.one\npackage:com.example.two\n' ;;
+    '-s TEST-SERIAL shell dumpsys package '*)
+        package="${!#}"
+        if [[ "$package" == "${MOCK_CODE_MISSING_PACKAGE:-}" ]]; then
+            printf '  codePath=/data/app/gone/base.apk\n'
+        elif [[ "$package" == "${MOCK_CODE_NO_PATH_PACKAGE:-}" ]]; then
+            printf '  Package [%s]:\n' "$package"
+        else
+            printf '  codePath=/system/app/Ok/Ok.apk\n'
+        fi ;;
+    '-s TEST-SERIAL shell test -e '*)
+        path="${!#}"
+        [[ "$path" == "/data/app/gone/base.apk" ]] && exit 1
+        exit 0 ;;
     '-s TEST-SERIAL shell pm install-existing --user 0 '*)
         [[ "${MOCK_RESTORE_SLEEP:-0}" == "1" ]] && sleep 2
         package="${!#}"
@@ -139,8 +152,7 @@ export MOCK_TIMEOUT_MODE=expire
 output="$(uraam_restore <<< $'1\ny' 2>&1)"
 unset MOCK_TIMEOUT_MODE
 [[ "$(count_install_existing)" -eq 0 ]] || fail "restore sent a command after the timeout"
-[[ "$(grep -c 'not restored' <<< "$output")" -eq 1 ]] || fail "restore continued after a timeout"
-grep -qi 'timed out' <<< "$output" || fail "restore did not report the timeout"
+grep -qi 'Code check timed out' <<< "$output" || fail "restore did not report the code-check timeout"
 pass "restore times out and stops the batch"
 
 # 5. Restore reports the cause returned by Android.
@@ -242,3 +254,22 @@ grep -q 'holds the device lock' <<< "$output" || fail "installer did not report 
 kill "$holder_pid" 2>/dev/null || true
 wait "$holder_pid" 2>/dev/null || true
 pass "APK installer refuses while another mutation holds the shared lock"
+
+# 9. Restore refuses one missing APK and still restores the next package.
+reset_log
+export MOCK_CODE_MISSING_PACKAGE=com.example.one
+output="$(uraam_restore <<< $'1\ny' 2>&1)"
+unset MOCK_CODE_MISSING_PACKAGE
+[[ "$(count_install_existing)" -eq 1 ]] || fail "restore did not continue after a missing APK"
+grep -q 'APK_MISSING (/data/app/gone/base.apk)' <<< "$output" || fail "restore did not name APK_MISSING: $output"
+grep -q 'pm install-existing --user 0 com.example.two' "$MOCK_ADB_LOG" || fail "restore skipped the next package"
+pass "restore refuses a package whose APK code is gone and continues"
+
+# 10. Restore refuses a package with no recorded code path.
+reset_log
+export MOCK_CODE_NO_PATH_PACKAGE=com.example.one
+output="$(uraam_restore <<< $'1\ny' 2>&1)"
+unset MOCK_CODE_NO_PATH_PACKAGE
+[[ "$(count_install_existing)" -eq 1 ]] || fail "restore attempted a package with no code path"
+grep -q 'APK_MISSING (no code path recorded)' <<< "$output" || fail "restore did not name the missing code path: $output"
+pass "restore refuses a package with no recorded code path"
