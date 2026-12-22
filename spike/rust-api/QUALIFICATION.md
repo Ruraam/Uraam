@@ -74,6 +74,21 @@ Prepared, **not published**:
       conditional policy, journal formats).
 - [ ] No tag or release without Rom's explicit validation.
 
+## Restore evidence: historical hardware proof vs current build
+
+- **Hardware validation (historical)**: the real ADB cycle
+  `ACTIVE → UNINSTALLED_FOR_USER → ACTIVE` on `com.samsung.android.app.dofviewer`
+  was validated on the S24+ on the pre-rebase head `00eb9c0`: apply and
+  guarded restore both `device_mutation.confirmed`, precise states verified
+  independently, journal complete.
+- **Current build (after the rebase and the conditional policy)**: qualified
+  by unit, integration and differential tests plus the read-only Bionic
+  smoke. It has **not** been re-validated with a real mutation. No new
+  mutant test runs without a separate explicit Go from Rom.
+
+This distinction is never collapsed in a report: a green test on the current
+build is not a new hardware proof of mutation.
+
 ## Remaining limits
 
 - Real Shizuku and root transports are not implemented in Rust.

@@ -5,6 +5,10 @@
 # architecture from uname -m. URAAM_ENGINE_DIR overrides the install location.
 set -euo pipefail
 DIR="${URAAM_ENGINE_DIR:-$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
+# Installed layout: <prefix>/bin/uraam-engine, payload in <prefix>/lib/uraam/engine.
+if [[ -z "${URAAM_ENGINE_DIR:-}" && -d "$DIR/../lib/uraam/engine" ]]; then
+    DIR="$(cd -P "$DIR/../lib/uraam/engine" && pwd)"
+fi
 case "$(uname -m)" in
     aarch64|arm64) ARCH=aarch64 ;;
     x86_64|amd64) ARCH=x86_64 ;;

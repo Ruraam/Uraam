@@ -147,7 +147,9 @@ def run_bash(case: Case, workspace: Path, repo: Path):
         "engine_version": "5.3.0",
         "backend": {"type": "ADB", "serial": "TEST-SERIAL", "available": True},
         "adb_devices": "List of devices attached\nTEST-SERIAL\tdevice\n",
-        "responses": dict(BASE_RESPONSES),
+        "responses": dict(
+            conditional_responses() if case.conditional else BASE_RESPONSES
+        ),
     }
     for package, responses in case.apply_responses.items():
         fixture["responses"][f"pm uninstall -k --user 0 {package}"] = bash_response(
@@ -296,20 +298,20 @@ def main() -> int:
             bash_journal = "clear" if bash_journal == "clear" else "uncertain"
             rust_journal = "clear" if rust_journal in ("cleared", "absent") else "uncertain"
             if case.conditional:
-                named = (
-                    rust.returncode == 5
-                    and rust_attempts == []
-                    and bash_attempts == ["com.example.a", "com.example.b"]
-                )
-                if named:
+                if rust.returncode != 5 or rust_attempts != []:
+                    failures += 1
+                    print(f"{case.name:24} UNEXPECTED: rust {rust_attempts} "
+                          f"rc={rust.returncode} {json.dumps(report)[:300]}")
+                elif bash_attempts == []:
+                    print(f"{case.name:24} identical (both refuse: conditional policy)")
+                elif bash_attempts == ["com.example.a", "com.example.b"]:
                     print(
                         f"{case.name:24} named divergence: bash attempts {bash_attempts}, "
-                        "rust refuses (conditional policy)"
+                        "rust refuses (Bash copy without the policy)"
                     )
                 else:
                     failures += 1
-                    print(f"{case.name:24} UNEXPECTED: bash {bash_attempts} rust {rust_attempts} "
-                          f"rc={rust.returncode} {json.dumps(report)[:300]}")
+                    print(f"{case.name:24} UNEXPECTED: bash {bash_attempts} rust {rust_attempts}")
                 continue
             problems = []
             if bash.returncode != 0 or rust.returncode != 0:
