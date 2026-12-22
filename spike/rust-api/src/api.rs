@@ -176,8 +176,18 @@ pub fn read_inventory(
     session: &Session<'_>,
     limits: &Limits,
 ) -> Result<InstalledPackages, ApiOutput> {
-    let active_raw = match capture(
-        &device_output(session, DeviceCommand::ListPackages(PackageListMode::All)),
+    read_package_list(session, PackageListMode::All, limits)
+}
+
+/// Read and validate one `pm list packages` subset, with the contract errors.
+/// The backup flow also uses the `-u` inventory.
+pub fn read_package_list(
+    session: &Session<'_>,
+    mode: PackageListMode,
+    limits: &Limits,
+) -> Result<InstalledPackages, ApiOutput> {
+    let raw = match capture(
+        &device_output(session, DeviceCommand::ListPackages(mode)),
         limits.inventory,
     ) {
         Ok(raw) => raw,
@@ -186,7 +196,7 @@ pub fn read_inventory(
         }
         Err(_) => return Err(ApiOutput::error(EXIT_DEVICE, MSG_INVENTORY_UNRELIABLE)),
     };
-    InstalledPackages::parse_pm_output(&active_raw, false)
+    InstalledPackages::parse_pm_output(&raw, false)
         .map_err(|_| ApiOutput::error(EXIT_DEVICE, MSG_INVENTORY_UNRELIABLE))
 }
 
@@ -334,7 +344,7 @@ fn package_info(
 
 /// Run a device command, mapping transport failures to the status the Bash
 /// transport would have produced.
-fn device_output(session: &Session<'_>, command: DeviceCommand) -> CommandOutput {
+pub(crate) fn device_output(session: &Session<'_>, command: DeviceCommand) -> CommandOutput {
     session.run(command).unwrap_or_else(|error| CommandOutput {
         status: error.as_command_status(),
         stdout: String::new(),

@@ -259,6 +259,82 @@ plan), 15 runs; 121.92 ms on the same inventory as a fixture with no transport,
 glibc on the normalized plan (SHA-256 identical); the ephemeral transfer was
 removed and its absence verified.
 
+## Backup and restore (step 6)
+
+`uraam-backup` has three explicit modes; effective restoration is absent.
+
+```bash
+uraam-backup create   --adb --catalogue uad_lists.json [--output FILE]
+uraam-backup plan     --adb --catalogue uad_lists.json --backup FILE [--allow-legacy]
+uraam-backup simulate --backup FILE --script SCRIPT.json --catalogue uad_lists.json [--fixture F]
+```
+
+**Format.** The document keeps the Bash fields (`name`, `description`,
+`author`, `version`, `device`, `android_version`, `created_at`, `apps`) so
+`uraam-api.sh`'s loader reads a Rust backup unchanged. Rust adds `schema`,
+`identity`, the exact inventory, the catalogue revision and a SHA-256
+`integrity` value over the document without that field. A Bash backup has none
+of the extras: it is read as `legacy_unverified` and needs `--allow-legacy` for
+a plan. Cross-read is proven in both directions in `backup_diff.py`.
+
+**Integrity and refusal.** A Rust backup with a wrong hash, invalid JSON,
+duplicate package, invalid identifier or unsupported schema is refused at
+read. A backup from another device, inventory or catalogue revision is
+`stale` with named reasons and cannot be planned silently.
+
+**Write is local and atomic.** A `0600` temporary file is renamed into place
+under an advisory lock (`std::fs::File::lock`), refusing an existing target.
+The device is never written. A hard link was tried first but Termux's app
+domain denies it; this is documented in the code.
+
+**Restore plan.** Each backup entry gets a named verdict: `RESTORABLE`,
+`ALREADY_PRESENT`, `ABSENT_FROM_DEVICE`, `PROTECTED`, `UNSAFE`, `UNKNOWN`,
+`ABSENT_FROM_CATALOGUE`, `SINGLE_SEGMENT`. Only `RESTORABLE` entries become
+`RestoreOperation`s (private fields). This is stricter than Bash restore,
+which attempts every package in the list.
+
+**Simulated restoration.** Scripted responses (`success`, `failure`,
+`timeout`, `truncated`), optional identity change after N packages, no retry.
+It stops on timeout/truncation/identity change and reports every package as
+`RESTORED`, `FAILED`, `SKIPPED` or `UNCERTAIN`. No process and no device call
+is involved: real restoration needs a mutating command that this step does
+not add.
+
+Differential (`backup_diff.py`, fixture-driven mock ADB, no device):
+
+| Case | Result |
+|---|---|
+| Rust backup → Bash loader | same 3 packages |
+| Bash backup → Rust (no flag) | refused `legacy_unverified` |
+| Bash backup → Rust (`--allow-legacy`) | same 3 packages |
+| Normal restore: Bash attempts vs Rust operations | identical |
+| Forged backup (protected, Unsafe, unknown, absent, present, `android`) | Rust operations are a strict subset; `android` `SINGLE_SEGMENT`, systemui `PROTECTED`, unsafe `UNSAFE`, unknown `UNKNOWN` |
+| Injected failure | Bash continues, Rust continues (1 failed, 2 restored) |
+| Injected timeout | both stop after the package (Rust skips the remaining 2) |
+
+Real S24+ (read-only, serial never printed): a Rust backup of **346** packages
+is read back by Bash as **346**; a Bash backup of **346** packages is read by
+Rust as **346** entries. Rust's dry-run plan allows **287** restorations and
+refuses **59** (`13` protected, `1` Unsafe, `45` absent from the catalogue).
+Bash restore was **not** run: it has no dry-run and would reinstall packages on
+the device.
+
+`uraam-backup` sizes:
+
+| Target | Unstripped | Stripped |
+|---|---:|---:|
+| aarch64 glibc | 5 353 992 B | **856 832 B** |
+| x86_64 glibc | 5 207 688 B | **893 848 B** |
+| aarch64 Bionic dynamic | 5 268 272 B | **799 200 B** |
+
+Timing (median): backup creation on the real device 1 666.12 ms total,
+1 623.38 ms ADB transport, 42.74 ms outside; restore dry-run 1 570.44 ms total,
+1 537.28 ms transport, 33.16 ms outside (11 runs each). Fixture dry-run:
+16.17 ms (50 runs, no transport). Termux Bionic smoke of `uraam-backup`
+(799 200 B stripped) matches glibc on the normalized create and plan outputs
+(SHA-256 identical); the ephemeral transfer was removed and its absence
+verified.
+
 ## Known limits
 
 - Real ADB is covered; **Shizuku and root are not**. A real `rish`/`su` path
@@ -287,6 +363,19 @@ removed and its absence verified.
   Rust is stricter here; no permissive operation results.
 - The plan JSON carries the device serial because revalidation needs it;
   reports and logs must redact it.
-- CI: `.github/workflows/rust-api-spike.yml` runs the glibc tests and both
-  fixture differentials on ubuntu-latest; the real-device differential and
+- Effective restoration is not implemented: it needs a mutating command, a
+  journal and a separate Go from Rom. This step stops at dry-run/simulation.
+- Bash-produced backups are legacy-unverified: no identity, inventory or
+  hash. They need `--allow-legacy`, and then only the current identity check
+  applies.
+- The Rust restore plan is stricter than Bash restore (protected, Unsafe,
+  unknown, absent-from-catalogue and already-present entries are not
+  attempted).
+- The backup is a restoration list, not app data or APKs, exactly like Bash.
+- Backups and plans contain device identity and inventory; files are `0600`
+  and the serial is never logged or reported.
+- `created_at` is UTC while Bash uses local time; `version` says 5.3.0 while
+  Bash still writes 4.4.6. Both are metadata that Bash does not parse.
+- CI: `.github/workflows/rust-api-spike.yml` runs the glibc tests and the
+  fixture differentials on ubuntu-latest; the real-device differentials and
   the SHIZUKU scenarios run locally.

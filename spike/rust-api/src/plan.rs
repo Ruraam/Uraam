@@ -200,7 +200,55 @@ impl PlanIdentity {
         }
     }
 
-    fn to_json(&self) -> Value {
+    /// Parse the identity object used by plans and backups.
+    pub fn from_json(value: &Value) -> Result<Self, PlanError> {
+        let identity = value
+            .as_object()
+            .ok_or_else(|| PlanError::InvalidPlan("identity must be an object".to_owned()))?;
+        let backend = identity
+            .get("backend")
+            .and_then(Value::as_str)
+            .ok_or_else(|| PlanError::InvalidPlan("missing identity.backend".to_owned()))?;
+        let serial = match identity.get("serial") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(serial)) => Some(serial.clone()),
+            Some(_) => {
+                return Err(PlanError::InvalidPlan(
+                    "identity.serial must be a string or null".to_owned(),
+                ));
+            }
+        };
+        let model = identity
+            .get("model")
+            .and_then(Value::as_str)
+            .ok_or_else(|| PlanError::InvalidPlan("missing identity.model".to_owned()))?;
+        let oem = identity
+            .get("oem")
+            .and_then(Value::as_str)
+            .ok_or_else(|| PlanError::InvalidPlan("missing identity.oem".to_owned()))?;
+        let rom = identity
+            .get("rom")
+            .and_then(Value::as_object)
+            .ok_or_else(|| PlanError::InvalidPlan("missing identity.rom".to_owned()))?;
+        let rom_name = rom
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| PlanError::InvalidPlan("missing identity.rom.name".to_owned()))?;
+        let rom_version = rom
+            .get("version")
+            .and_then(Value::as_str)
+            .ok_or_else(|| PlanError::InvalidPlan("missing identity.rom.version".to_owned()))?;
+        Ok(Self {
+            backend: backend.to_owned(),
+            serial,
+            model: model.to_owned(),
+            oem: oem.to_owned(),
+            rom_name: rom_name.to_owned(),
+            rom_version: rom_version.to_owned(),
+        })
+    }
+
+    pub fn to_json(&self) -> Value {
         json!({
             "backend": self.backend,
             "serial": self.serial,
@@ -210,7 +258,7 @@ impl PlanIdentity {
         })
     }
 
-    fn differences(&self, current: &PlanIdentity) -> Vec<StaleReason> {
+    pub(crate) fn differences(&self, current: &PlanIdentity) -> Vec<StaleReason> {
         let mut reasons = Vec::new();
         if self.backend != current.backend {
             reasons.push(StaleReason::BackendChanged);
@@ -260,7 +308,31 @@ impl InventorySnapshot {
         self.packages.is_empty()
     }
 
-    fn to_json(&self) -> Value {
+    /// Parse the exact inventory object used by plans and backups.
+    pub fn from_json(value: &Value) -> Result<Self, PlanError> {
+        let inventory = value
+            .as_object()
+            .ok_or_else(|| PlanError::InvalidPlan("inventory must be an object".to_owned()))?;
+        let packages: Vec<String> = inventory
+            .get("packages")
+            .and_then(Value::as_array)
+            .ok_or_else(|| PlanError::InvalidPlan("missing inventory.packages".to_owned()))?
+            .iter()
+            .map(|item| {
+                item.as_str().map(str::to_owned).ok_or_else(|| {
+                    PlanError::InvalidPlan("inventory.packages entries must be strings".to_owned())
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        if inventory.get("count").and_then(Value::as_u64) != Some(packages.len() as u64) {
+            return Err(PlanError::InvalidPlan(
+                "inventory.count does not match inventory.packages".to_owned(),
+            ));
+        }
+        Ok(Self { packages })
+    }
+
+    pub fn to_json(&self) -> Value {
         json!({"count": self.packages.len(), "packages": self.packages})
     }
 }
@@ -283,6 +355,7 @@ pub enum StaleReason {
     RomChanged,
     InventoryChanged,
     CatalogueChanged,
+    MissingMetadata,
 }
 
 impl StaleReason {
@@ -295,6 +368,7 @@ impl StaleReason {
             StaleReason::RomChanged => "ROM_CHANGED",
             StaleReason::InventoryChanged => "INVENTORY_CHANGED",
             StaleReason::CatalogueChanged => "CATALOGUE_CHANGED",
+            StaleReason::MissingMetadata => "MISSING_METADATA",
         }
     }
 }
@@ -594,75 +668,17 @@ impl PlanSnapshot {
     pub fn from_json(value: &Value) -> Result<Self, PlanError> {
         let identity = value
             .get("identity")
-            .and_then(Value::as_object)
             .ok_or_else(|| PlanError::InvalidPlan("missing identity object".to_owned()))?;
-        let backend = identity
-            .get("backend")
-            .and_then(Value::as_str)
-            .ok_or_else(|| PlanError::InvalidPlan("missing identity.backend".to_owned()))?;
-        let serial = match identity.get("serial") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(serial)) => Some(serial.clone()),
-            Some(_) => {
-                return Err(PlanError::InvalidPlan(
-                    "identity.serial must be a string or null".to_owned(),
-                ));
-            }
-        };
-        let model = identity
-            .get("model")
-            .and_then(Value::as_str)
-            .ok_or_else(|| PlanError::InvalidPlan("missing identity.model".to_owned()))?;
-        let oem = identity
-            .get("oem")
-            .and_then(Value::as_str)
-            .ok_or_else(|| PlanError::InvalidPlan("missing identity.oem".to_owned()))?;
-        let rom = identity
-            .get("rom")
-            .and_then(Value::as_object)
-            .ok_or_else(|| PlanError::InvalidPlan("missing identity.rom".to_owned()))?;
-        let rom_name = rom
-            .get("name")
-            .and_then(Value::as_str)
-            .ok_or_else(|| PlanError::InvalidPlan("missing identity.rom.name".to_owned()))?;
-        let rom_version = rom
-            .get("version")
-            .and_then(Value::as_str)
-            .ok_or_else(|| PlanError::InvalidPlan("missing identity.rom.version".to_owned()))?;
         let inventory = value
             .get("inventory")
-            .and_then(Value::as_object)
             .ok_or_else(|| PlanError::InvalidPlan("missing inventory object".to_owned()))?;
-        let packages: Vec<String> = inventory
-            .get("packages")
-            .and_then(Value::as_array)
-            .ok_or_else(|| PlanError::InvalidPlan("missing inventory.packages".to_owned()))?
-            .iter()
-            .map(|item| {
-                item.as_str().map(str::to_owned).ok_or_else(|| {
-                    PlanError::InvalidPlan("inventory.packages entries must be strings".to_owned())
-                })
-            })
-            .collect::<Result<_, _>>()?;
-        if inventory.get("count").and_then(Value::as_u64) != Some(packages.len() as u64) {
-            return Err(PlanError::InvalidPlan(
-                "inventory.count does not match inventory.packages".to_owned(),
-            ));
-        }
         let catalogue_revision = value
             .pointer("/catalogue/revision")
             .and_then(Value::as_str)
             .ok_or_else(|| PlanError::InvalidPlan("missing catalogue.revision".to_owned()))?;
         Ok(Self {
-            identity: PlanIdentity {
-                backend: backend.to_owned(),
-                serial,
-                model: model.to_owned(),
-                oem: oem.to_owned(),
-                rom_name: rom_name.to_owned(),
-                rom_version: rom_version.to_owned(),
-            },
-            inventory: InventorySnapshot { packages },
+            identity: PlanIdentity::from_json(identity)?,
+            inventory: InventorySnapshot::from_json(inventory)?,
             catalogue_revision: catalogue_revision.to_owned(),
         })
     }

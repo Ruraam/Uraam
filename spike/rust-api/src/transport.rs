@@ -131,7 +131,11 @@ impl DeviceProperty {
 /// `pm list packages` subset.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PackageListMode {
+    /// Active packages for user 0 (`pm list packages --user 0`).
     All,
+    /// Every package known to Package Manager, including uninstalled ones
+    /// (`pm list packages -u --user 0`). Read-only; needed by backups.
+    AllIncludingUninstalled,
     System,
     User,
 }
@@ -140,6 +144,7 @@ impl PackageListMode {
     fn fixture_key(self) -> &'static str {
         match self {
             PackageListMode::All => "pm list packages --user 0",
+            PackageListMode::AllIncludingUninstalled => "pm list packages -u --user 0",
             PackageListMode::System => "pm list packages -s --user 0",
             PackageListMode::User => "pm list packages -3 --user 0",
         }
@@ -182,6 +187,12 @@ impl DeviceCommand {
             }
             DeviceCommand::ListPackages(PackageListMode::All) => {
                 vec!["pm", "list", "packages", "--user", "0"]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect()
+            }
+            DeviceCommand::ListPackages(PackageListMode::AllIncludingUninstalled) => {
+                vec!["pm", "list", "packages", "-u", "--user", "0"]
                     .into_iter()
                     .map(str::to_owned)
                     .collect()
@@ -342,6 +353,7 @@ mod tests {
         let commands = [
             DeviceCommand::GetProp(DeviceProperty::Model),
             DeviceCommand::ListPackages(PackageListMode::All),
+            DeviceCommand::ListPackages(PackageListMode::AllIncludingUninstalled),
             DeviceCommand::ListPackages(PackageListMode::System),
             DeviceCommand::ListPackages(PackageListMode::User),
             DeviceCommand::PackagePaths(package.clone()),

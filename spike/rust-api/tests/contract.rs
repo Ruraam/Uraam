@@ -826,6 +826,18 @@ fn sources_have_no_external_process_or_write_path() {
         "popen",
         "system(",
     ];
+    // Local backup writing is a host-side, atomic, documented path; it is
+    // not a device or transport path. Only backup.rs may name these.
+    const WRITE_TOKENS: &[&str] = &[
+        "fs::write",
+        "File::create",
+        "OpenOptions",
+        "remove_file",
+        "remove_dir",
+        "create_dir",
+        "rename(",
+        "set_permissions",
+    ];
     let source_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut checked = 0;
     for file in rust_files(&source_dir) {
@@ -833,10 +845,14 @@ fn sources_have_no_external_process_or_write_path() {
         // Test modules may create mock scripts; the shipped code is what
         // precedes #[cfg(test)].
         let production = text.split("#[cfg(test)]").next().unwrap_or(&text);
-        let is_adb_transport =
-            file.file_name().and_then(|n| n.to_str()) == Some("transport_adb.rs");
+        let file_name = file.file_name().and_then(|n| n.to_str());
+        let is_adb_transport = file_name == Some("transport_adb.rs");
+        let is_backup_writer = file_name == Some("backup.rs");
         for needle in FORBIDDEN {
             if is_adb_transport && PROCESS_TOKENS.contains(needle) {
+                continue;
+            }
+            if is_backup_writer && WRITE_TOKENS.contains(needle) {
                 continue;
             }
             assert!(
@@ -857,7 +873,7 @@ fn sources_have_no_external_process_or_write_path() {
                 "\"-c\"",
             ] {
                 assert!(
-                    !text.contains(forbidden),
+                    !production.contains(forbidden),
                     "transport contains {forbidden:?}"
                 );
             }
