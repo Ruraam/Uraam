@@ -452,6 +452,27 @@ SHA-256 `1fef735e…`). Protocol, to run only after Rom's explicit Go:
 The ADB transport currently refuses the apply variant, so step 3 also needs
 the separately approved widening of that transport to the mutating command.
 
+### First framed real apply (2026-12-22)
+
+The dedicated APK could not be used: `com.uraam.test.restorable` is absent from
+the pinned UAD catalogue, so the fail-closed policy classified it
+`BLOCKED_UNKNOWN`; nothing was installed. Rom chose another reversible
+catalogue package. `com.samsung.android.app.dofviewer` (Advanced, system
+priv-app, versionName 11.0.25) was prepared read-only: fresh verified backup
+(346 entries), one-operation plan, journal absent and archived, lock free,
+identity confirmed, saved APK SHA-256 `e7647997…`. Rom confirmed `APPLY 1`.
+
+Result: before `ACTIVE`, after `UNINSTALLED_FOR_USER`, journal `started` then
+`cleared` (0600, identity hash, plan hash, backup path and hash, before/after).
+`pm install-existing --user 0` restored the package; the final state is
+`ACTIVE` with the same APK path. The serial is redacted everywhere.
+
+A defect was found by this run: the report claimed `simulated: true` and
+`device_mutated: false` even for the real ADB transport. It is fixed
+(`ApplyTransport::is_simulated`, regression test) after the run; the run's raw
+report still carries the wrong flags, while the journal and the device state
+are the authoritative record.
+
 ## Known limits
 
 - Real ADB is covered; **Shizuku and root are not**. A real `rish`/`su` path

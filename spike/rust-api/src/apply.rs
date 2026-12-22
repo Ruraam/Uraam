@@ -202,6 +202,7 @@ pub struct ApplyEntry {
 #[derive(Clone, Debug)]
 pub struct ApplyReport {
     cancelled: bool,
+    simulated: bool,
     confirmation: String,
     entries: Vec<ApplyEntry>,
     journal_final: JournalState,
@@ -209,9 +210,10 @@ pub struct ApplyReport {
 }
 
 impl ApplyReport {
-    fn cancelled_report() -> Self {
+    fn cancelled_report(simulated: bool) -> Self {
         Self {
             cancelled: true,
+            simulated,
             confirmation: "cancelled".to_owned(),
             entries: Vec::new(),
             journal_final: JournalState::Absent,
@@ -248,8 +250,8 @@ impl ApplyReport {
         json!({
             "status": "ok",
             "schema": APPLY_REPORT_SCHEMA,
-            "simulated": true,
-            "device_mutated": false,
+            "simulated": self.simulated,
+            "device_mutated": !self.simulated && !self.cancelled,
             "cancelled": self.cancelled,
             "confirmation": self.confirmation,
             "entries": self.entries.iter().map(|entry| {
@@ -456,7 +458,7 @@ where
 
     let expected_confirmation = format!("APPLY {}", revalidated.len());
     if request.confirmation != expected_confirmation {
-        return Ok(ApplyReport::cancelled_report());
+        return Ok(ApplyReport::cancelled_report(transport.is_simulated()));
     }
 
     journal.archive_if_large()?;
@@ -642,6 +644,7 @@ where
             });
     Ok(ApplyReport {
         cancelled: false,
+        simulated: transport.is_simulated(),
         confirmation: "accepted".to_owned(),
         entries,
         journal_final,
@@ -1143,6 +1146,10 @@ pub enum ApplyResponse {
 pub trait ApplyTransport {
     fn apply(&self, operation: &RevalidatedOperation) -> ApplyResponse;
     fn state(&self) -> Result<DeviceInventoryState, TransportError>;
+
+    /// True for the scripted transport, false for a real transport. The
+    /// report must not claim "simulated" after a real device command.
+    fn is_simulated(&self) -> bool;
 }
 
 /// Scripted, in-memory apply transport.
@@ -1257,6 +1264,10 @@ fn parse_apply_response(value: &Value) -> Result<ApplyResponse, String> {
 }
 
 impl ApplyTransport for SimulatedApplyTransport {
+    fn is_simulated(&self) -> bool {
+        true
+    }
+
     fn apply(&self, operation: &RevalidatedOperation) -> ApplyResponse {
         let package = operation.package().as_str().to_owned();
         let response = match self.responses.borrow_mut().get_mut(&package) {
@@ -1882,6 +1893,50 @@ mod tests {
             error,
             ApplyError::OperationNoLongerSelectable { .. }
         ));
+    }
+
+    struct RealLike(SimulatedApplyTransport);
+
+    impl ApplyTransport for RealLike {
+        fn apply(&self, operation: &RevalidatedOperation) -> ApplyResponse {
+            self.0.apply(operation)
+        }
+
+        fn state(&self) -> Result<DeviceInventoryState, TransportError> {
+            self.0.state()
+        }
+
+        fn is_simulated(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn a_real_transport_is_not_reported_as_simulated() {
+        let (dir, view, saved, catalogue, inventory) = normal_setup();
+        let lock = dir.path().join("apply.lock");
+        let journal_path = dir.path().join("journal.json");
+        let mut transport = RealLike(scripted());
+        let report = apply(
+            request(&view, &saved, &catalogue, &lock, &journal_path, "APPLY 2"),
+            || Ok(state(inventory.clone())),
+            &mut transport,
+        )
+        .unwrap();
+        let value = report.to_json();
+        assert_eq!(value["simulated"], false);
+        assert_eq!(value["device_mutated"], true);
+
+        let mut transport = RealLike(scripted());
+        let report = apply(
+            request(&view, &saved, &catalogue, &lock, &journal_path, "nope"),
+            || Ok(state(inventory)),
+            &mut transport,
+        )
+        .unwrap();
+        let value = report.to_json();
+        assert_eq!(value["simulated"], false);
+        assert_eq!(value["device_mutated"], false);
     }
 
     #[test]

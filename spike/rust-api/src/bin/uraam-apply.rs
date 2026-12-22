@@ -22,6 +22,7 @@ use uraam_api::plan::PlanIdentity;
 use uraam_api::session::ActiveTransport;
 use uraam_api::state::DeviceInventoryState;
 use uraam_api::transport::{PackageListMode, Session};
+use uraam_api::transport_adb::AdbApplyTransport;
 
 use uraam_core::catalogue::Catalogue;
 use uraam_core::inventory::InstalledPackages;
@@ -120,7 +121,6 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
         ("--plan", &options.plan),
         ("--backup", &options.backup),
         ("--catalogue", &options.catalogue),
-        ("--script", &options.script),
         ("--confirm", &options.confirmation),
     ] {
         if value.is_none() {
@@ -159,15 +159,6 @@ fn run(options: &Options) -> Result<Value, Failure> {
         });
     let catalogue = Catalogue::load(&catalogue_path, &manifest)
         .map_err(|error| Failure::new(EXIT_ENGINE, format!("cannot load catalogue: {error}")))?;
-    let script_value = read_json(
-        Path::new(options.script.as_deref().expect("checked")),
-        MAX_SCRIPT_BYTES,
-    )
-    .map_err(|message| Failure::new(EXIT_ENGINE, message))?;
-    let initial_state = initial_state(&script_value).map_err(apply_failure)?;
-    let mut apply_transport = SimulatedApplyTransport::from_json(&script_value, initial_state)
-        .map_err(|message| Failure::new(EXIT_USAGE, message))?;
-
     let active = ActiveTransport::open(options.fixture.clone(), options.adb)
         .map_err(|error| Failure::new(EXIT_ENGINE, error.to_string()))?;
     let limits = Limits::from_env();
@@ -214,7 +205,30 @@ fn run(options: &Options) -> Result<Value, Failure> {
         confirmation: options.confirmation.as_deref().expect("checked"),
         reconcile: options.reconcile.as_deref(),
     };
-    let report = apply(request, refresh, &mut apply_transport).map_err(apply_failure)?;
+    let report = match &active {
+        ActiveTransport::Adb(adb) => {
+            if options.script.is_some() {
+                return Err(Failure::new(
+                    EXIT_USAGE,
+                    "--script is only for the simulated transport",
+                ));
+            }
+            let mut transport = AdbApplyTransport::new(adb);
+            apply(request, refresh, &mut transport).map_err(apply_failure)?
+        }
+        _ => {
+            let script_path = options
+                .script
+                .as_deref()
+                .ok_or_else(|| Failure::new(EXIT_USAGE, "--script is required with a fixture"))?;
+            let script_value = read_json(Path::new(script_path), MAX_SCRIPT_BYTES)
+                .map_err(|message| Failure::new(EXIT_ENGINE, message))?;
+            let initial_state = initial_state(&script_value).map_err(apply_failure)?;
+            let mut transport = SimulatedApplyTransport::from_json(&script_value, initial_state)
+                .map_err(|message| Failure::new(EXIT_USAGE, message))?;
+            apply(request, refresh, &mut transport).map_err(apply_failure)?
+        }
+    };
     if std::env::var("URAAM_API_TIMING").as_deref() == Ok("1")
         && let Some(time) = active.transport_time()
     {

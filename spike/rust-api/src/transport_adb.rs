@@ -17,11 +17,15 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use crate::apply::{ApplyResponse, ApplyTransport, RevalidatedOperation};
 use crate::contract::ENGINE_VERSION;
 use crate::limits::{CommandOutput, Limits, limit_or_default};
+use crate::state::DeviceInventoryState;
 use crate::transport::{
-    Backend, DeviceCommand, ReadCommand, Transport, TransportError, TransportKind,
+    Backend, DeviceCommand, PackageListMode, ReadCommand, Transport, TransportError, TransportKind,
 };
+
+use uraam_core::inventory::InstalledPackages;
 
 /// The one program this crate can execute.
 const ADB: &str = "adb";
@@ -30,6 +34,7 @@ const MAX_TIMEOUT_SECONDS: usize = 30;
 const ADB_DISCOVERY_BYTES: usize = 64 * 1024;
 const ADB_STATE_BYTES: usize = 4 * 1024;
 const GETPROP_BYTES: usize = 64 * 1024;
+const APPLY_BYTES: usize = 64 * 1024;
 
 /// A connected ADB transport.
 pub struct AdbTransport {
@@ -119,15 +124,17 @@ impl Transport for AdbTransport {
     }
 
     fn run(&self, command: &DeviceCommand) -> Result<CommandOutput, TransportError> {
-        // The real transport has no apply path: only the closed read set can
-        // reach the process runner.
-        let Some(read) = command.as_read() else {
-            return Err(TransportError::Unavailable);
+        // Two shapes only: a closed read command, or the single typed apply
+        // operation that carries a RevalidatedOperation. There is no
+        // `Shell(String)` and no other mutating variant.
+        let (argv, byte_limit) = match command {
+            DeviceCommand::Read(read) => (read.shell_argv(), self.byte_limit(read)),
+            DeviceCommand::Apply(operation) => (operation.shell_argv(), APPLY_BYTES),
         };
         let mut args = vec!["-s".to_owned(), self.serial.clone(), "shell".to_owned()];
-        args.extend(read.shell_argv());
+        args.extend(argv);
         let start = Instant::now();
-        let result = run_bounded(&args, self.timeout, self.byte_limit(read));
+        let result = run_bounded(&args, self.timeout, byte_limit);
         self.transport_time
             .set(self.transport_time.get() + start.elapsed());
         result
@@ -254,6 +261,58 @@ fn read_capped(mut stdout: impl Read, byte_limit: usize, sender: mpsc::Sender<Ve
                 total += take;
             }
         }
+    }
+}
+
+/// Real apply transport over the ADB connection.
+///
+/// This is the only implementation outside the simulator, and it exists only
+/// for the single framed real test authorised by Rom. It accepts nothing but a
+/// [`RevalidatedOperation`] and always runs the fixed `adb` program through
+/// [`AdbTransport::run`].
+pub struct AdbApplyTransport<'a> {
+    adb: &'a AdbTransport,
+}
+
+impl<'a> AdbApplyTransport<'a> {
+    pub fn new(adb: &'a AdbTransport) -> Self {
+        Self { adb }
+    }
+
+    fn read_inventory(&self, mode: PackageListMode) -> Result<InstalledPackages, TransportError> {
+        let output = self.adb.run(&DeviceCommand::list_packages(mode))?;
+        let allow_empty = matches!(
+            mode,
+            PackageListMode::System | PackageListMode::User | PackageListMode::Disabled
+        );
+        InstalledPackages::parse_pm_output(&output.stdout, allow_empty)
+            .map_err(|_| TransportError::Unavailable)
+    }
+}
+
+impl ApplyTransport for AdbApplyTransport<'_> {
+    fn is_simulated(&self) -> bool {
+        false
+    }
+
+    fn apply(&self, operation: &RevalidatedOperation) -> ApplyResponse {
+        match self.adb.run(&DeviceCommand::Apply(operation.clone())) {
+            Ok(output) if output.status == 0 => ApplyResponse::Success,
+            Ok(output) => ApplyResponse::Failure {
+                status: output.status,
+                message: output.stdout,
+            },
+            Err(TransportError::Timeout) => ApplyResponse::Timeout,
+            Err(_) => ApplyResponse::Disconnected,
+        }
+    }
+
+    fn state(&self) -> Result<DeviceInventoryState, TransportError> {
+        Ok(DeviceInventoryState {
+            all: self.read_inventory(PackageListMode::AllIncludingUninstalled)?,
+            active: self.read_inventory(PackageListMode::All)?,
+            disabled: self.read_inventory(PackageListMode::Disabled)?,
+        })
     }
 }
 
