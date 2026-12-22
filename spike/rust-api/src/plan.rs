@@ -683,6 +683,15 @@ impl PlanSnapshot {
         })
     }
 
+    /// Canonical JSON of the snapshot (used for the apply journal hash).
+    pub fn to_json(&self) -> Value {
+        json!({
+            "identity": self.identity.to_json(),
+            "inventory": self.inventory.to_json(),
+            "catalogue": {"revision": self.catalogue_revision}
+        })
+    }
+
     pub fn check(&self, current: &PlanSnapshot) -> PlanState {
         let mut reasons = self.identity.differences(&current.identity);
         if self.inventory != current.inventory {

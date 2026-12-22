@@ -20,5 +20,6 @@ pub mod plan;
 pub mod restore;
 pub mod session;
 pub mod sha256;
+pub mod state;
 pub mod transport;
 pub mod transport_adb;

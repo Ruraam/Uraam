@@ -196,7 +196,13 @@ pub fn read_package_list(
         }
         Err(_) => return Err(ApiOutput::error(EXIT_DEVICE, MSG_INVENTORY_UNRELIABLE)),
     };
-    InstalledPackages::parse_pm_output(&raw, false)
+    // The engine allows an empty subset for system/user/disabled; the active
+    // inventory (and the backup's full inventory) must not be empty.
+    let allow_empty = matches!(
+        mode,
+        PackageListMode::System | PackageListMode::User | PackageListMode::Disabled
+    );
+    InstalledPackages::parse_pm_output(&raw, allow_empty)
         .map_err(|_| ApiOutput::error(EXIT_DEVICE, MSG_INVENTORY_UNRELIABLE))
 }
 

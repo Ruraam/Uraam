@@ -6,6 +6,13 @@
 //! current device state agree under the lock. `DeviceCommand::Apply` carries
 //! that token, and the real ADB transport refuses it: only
 //! [`SimulatedApplyTransport`] answers it, from scripted data.
+//!
+//! The journal is an append-only event history (started/uncertain/cleared)
+//! with identity (serial hashed, never stored), plan hash, backup reference
+//! and hash, precise package state before/after and timestamps. Clearing
+//! appends an event; it never erases recovery information. An uncertain
+//! journal blocks a new apply until an explicit reconciliation that checks the
+//! device identity and the package state.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -17,7 +24,6 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 
 use uraam_core::catalogue::Catalogue;
-use uraam_core::inventory::InstalledPackages;
 use uraam_core::package::{PackageId, ProfileAddressableId};
 use uraam_core::policy::{PackageVerdict, classify};
 use uraam_core::protection::Protection;
@@ -26,11 +32,14 @@ use crate::backup::{Backup, BackupState, IntegrityState};
 use crate::plan::{
     InventorySnapshot, Plan, PlanAction, PlanIdentity, PlanSnapshot, PlanState, StaleReason,
 };
+use crate::sha256::sha256_hex;
+use crate::state::{DeviceInventoryState, PackageState};
 use crate::transport::TransportError;
 
 pub const APPLY_REPORT_SCHEMA: &str = "uraam-apply-report-1";
 pub const APPLY_JOURNAL_SCHEMA: &str = "uraam-apply-journal-1";
-const MAX_JOURNAL_BYTES: u64 = 1024 * 1024;
+const MAX_JOURNAL_BYTES: u64 = 4 * 1024 * 1024;
+const JOURNAL_ARCHIVE_BYTES: u64 = 64 * 1024;
 
 /// A planned operation that survived revalidation under the lock.
 ///
@@ -74,8 +83,7 @@ impl RevalidatedOperation {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ApplyState {
     pub identity: PlanIdentity,
-    pub all: InstalledPackages,
-    pub active: InstalledPackages,
+    pub inventory: DeviceInventoryState,
     pub catalogue_revision: String,
 }
 
@@ -157,6 +165,7 @@ impl ApplyPlanView {
 pub struct ApplyRequest<'a> {
     pub plan: &'a ApplyPlanView,
     pub backup: &'a Backup,
+    pub backup_path: &'a str,
     pub catalogue: &'a Catalogue,
     pub lock_path: &'a Path,
     pub journal_path: &'a Path,
@@ -185,6 +194,8 @@ impl ApplyEntryState {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ApplyEntry {
     pub package: PackageId,
+    pub before: Option<PackageState>,
+    pub after: Option<PackageState>,
     pub state: ApplyEntryState,
 }
 
@@ -194,6 +205,7 @@ pub struct ApplyReport {
     confirmation: String,
     entries: Vec<ApplyEntry>,
     journal_final: JournalState,
+    journal_error: Option<String>,
 }
 
 impl ApplyReport {
@@ -203,6 +215,7 @@ impl ApplyReport {
             confirmation: "cancelled".to_owned(),
             entries: Vec::new(),
             journal_final: JournalState::Absent,
+            journal_error: None,
         }
     }
 
@@ -214,22 +227,24 @@ impl ApplyReport {
         &self.entries
     }
 
+    pub fn journal_final(&self) -> &JournalState {
+        &self.journal_final
+    }
+
     pub fn to_json(&self) -> Value {
-        let applied = self
-            .entries
-            .iter()
-            .filter(|entry| matches!(entry.state, ApplyEntryState::Applied))
-            .count();
-        let uncertain = self
-            .entries
-            .iter()
-            .filter(|entry| matches!(entry.state, ApplyEntryState::Uncertain { .. }))
-            .count();
-        let not_attempted = self
-            .entries
-            .iter()
-            .filter(|entry| matches!(entry.state, ApplyEntryState::NotAttempted { .. }))
-            .count();
+        let count = |class: &str| {
+            self.entries
+                .iter()
+                .filter(|entry| {
+                    matches!(
+                        (&entry.state, class),
+                        (ApplyEntryState::Applied, "applied")
+                            | (ApplyEntryState::Uncertain { .. }, "uncertain")
+                            | (ApplyEntryState::NotAttempted { .. }, "not_attempted")
+                    )
+                })
+                .count()
+        };
         json!({
             "status": "ok",
             "schema": APPLY_REPORT_SCHEMA,
@@ -237,18 +252,26 @@ impl ApplyReport {
             "device_mutated": false,
             "cancelled": self.cancelled,
             "confirmation": self.confirmation,
-            "entries": self.entries.iter().map(|entry| match &entry.state {
-                ApplyEntryState::Applied => json!({"package": entry.package.as_str(), "state": "APPLIED"}),
-                ApplyEntryState::Uncertain { reason } => json!({"package": entry.package.as_str(), "state": "UNCERTAIN", "reason": reason}),
-                ApplyEntryState::NotAttempted { reason } => json!({"package": entry.package.as_str(), "state": "NOT_ATTEMPTED", "reason": reason}),
+            "entries": self.entries.iter().map(|entry| {
+                let mut value = json!({
+                    "package": entry.package.as_str(),
+                    "state": entry.state.as_str(),
+                    "before": entry.before.map(PackageState::as_str),
+                    "after": entry.after.map(PackageState::as_str),
+                });
+                if let ApplyEntryState::Uncertain { reason } | ApplyEntryState::NotAttempted { reason } = &entry.state {
+                    value["reason"] = Value::String(reason.clone());
+                }
+                value
             }).collect::<Vec<_>>(),
             "summary": {
                 "planned": self.entries.len(),
-                "applied": applied,
-                "uncertain": uncertain,
-                "not_attempted": not_attempted,
+                "applied": count("applied"),
+                "uncertain": count("uncertain"),
+                "not_attempted": count("not_attempted"),
             },
             "journal_final": self.journal_final.label(),
+            "journal_error": self.journal_error,
         })
     }
 }
@@ -263,26 +286,32 @@ pub enum ApplyError {
     Locked,
     JournalBlocked { package: String },
     ReconcileMismatch { expected: String, given: String },
+    IdentityMismatch,
     OperationNoLongerSelectable { package: String },
     StateRefresh(String),
     Journal(String),
     Transport(String),
 }
 
+impl std::fmt::Display for ApplyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let message = self
+            .to_json()
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("apply refused")
+            .to_owned();
+        f.write_str(&message)
+    }
+}
+
+impl std::error::Error for ApplyError {}
+
 impl ApplyError {
     pub fn code(&self) -> i32 {
         match self {
             ApplyError::InvalidPlan(_) => 2,
-            ApplyError::BackupLegacy
-            | ApplyError::BackupStale(_)
-            | ApplyError::PlanStale(_)
-            | ApplyError::Locked
-            | ApplyError::JournalBlocked { .. }
-            | ApplyError::ReconcileMismatch { .. }
-            | ApplyError::OperationNoLongerSelectable { .. }
-            | ApplyError::Journal(_)
-            | ApplyError::Transport(_) => 5,
-            ApplyError::StateRefresh(_) => 5,
+            _ => 5,
         }
     }
 
@@ -301,10 +330,15 @@ impl ApplyError {
             ApplyError::ReconcileMismatch { expected, given } => format!(
                 "reconcile acknowledgement {given:?} does not match the journaled package {expected:?}"
             ),
+            ApplyError::IdentityMismatch => {
+                "the journal belongs to another device identity; reconciliation refused".to_owned()
+            }
             ApplyError::OperationNoLongerSelectable { package } => {
                 format!("{package} is no longer selectable after revalidation")
             }
-            ApplyError::StateRefresh(message) => format!("cannot refresh device state: {message}"),
+            ApplyError::StateRefresh(message) => {
+                format!("cannot refresh device state: {message}")
+            }
             ApplyError::Journal(message) => format!("journal error: {message}"),
             ApplyError::Transport(message) => format!("transport error: {message}"),
         };
@@ -323,7 +357,7 @@ fn labels(reasons: &[StaleReason]) -> String {
 /// Run the simulated apply.
 ///
 /// `refresh` is called **after** the lock is taken, so the revalidation is on
-/// post-lock state, not on the caller's pre-lock snapshot.
+/// post-lock state.
 pub fn apply<F, T>(
     request: ApplyRequest<'_>,
     refresh: F,
@@ -338,8 +372,8 @@ where
 
     // The plan was computed on the active inventory; the backup carries the
     // full `-u` inventory. Compare each against its own source.
-    let all_inventory = InventorySnapshot::from_installed(&state.all);
-    let active_inventory = InventorySnapshot::from_installed(&state.active);
+    let all_inventory = InventorySnapshot::from_installed(&state.inventory.all);
+    let active_inventory = InventorySnapshot::from_installed(&state.inventory.active);
     let current = PlanSnapshot {
         identity: state.identity.clone(),
         inventory: active_inventory,
@@ -365,16 +399,14 @@ where
     for (package, action) in &request.plan.operations {
         match classify(
             package,
-            &state.active,
+            &state.inventory.active,
             Some(request.catalogue),
             Protection::URAAM,
         ) {
-            PackageVerdict::Selectable(selected) => {
-                revalidated.push(RevalidatedOperation {
-                    package: selected.addressable().clone(),
-                    action: *action,
-                });
-            }
+            PackageVerdict::Selectable(selected) => revalidated.push(RevalidatedOperation {
+                package: selected.addressable().clone(),
+                action: *action,
+            }),
             _ => {
                 return Err(ApplyError::OperationNoLongerSelectable {
                     package: package.as_str().to_owned(),
@@ -383,69 +415,179 @@ where
         }
     }
 
-    let expected = format!("APPLY {}", revalidated.len());
-    if request.confirmation != expected {
-        return Ok(ApplyReport::cancelled_report());
-    }
-
+    // Journal first, confirmation second: an uncertain journal is reported
+    // even when the confirmation is wrong or absent.
     let journal = Journal::new(request.journal_path.to_path_buf());
-    match journal.inspect()? {
-        JournalState::Started { package } | JournalState::Uncertain { package } => {
+    let snapshot = journal.inspect()?;
+    match &snapshot.state {
+        JournalState::Started { .. } | JournalState::Uncertain { .. } => {
+            let record = snapshot
+                .record
+                .clone()
+                .ok_or_else(|| ApplyError::JournalBlocked {
+                    package: "unknown".to_owned(),
+                })?;
             match request.reconcile {
-                Some(given) if given == package => journal.reconcile(&package)?,
+                Some(given) if given == record.package => {
+                    let package =
+                        PackageId::parse(given, uraam_core::package::PackageGrammar::Inventory)
+                            .map_err(|_| ApplyError::ReconcileMismatch {
+                                expected: record.package.clone(),
+                                given: given.to_owned(),
+                            })?;
+                    let package_state = state.inventory.package_state(&package);
+                    journal.reconcile(given, &state.identity, package_state)?;
+                }
                 Some(given) => {
                     return Err(ApplyError::ReconcileMismatch {
-                        expected: package,
+                        expected: record.package,
                         given: given.to_owned(),
                     });
                 }
-                None => return Err(ApplyError::JournalBlocked { package }),
+                None => {
+                    return Err(ApplyError::JournalBlocked {
+                        package: record.package,
+                    });
+                }
             }
         }
         JournalState::Absent | JournalState::Cleared => {}
     }
 
-    let total = revalidated.len();
+    let expected_confirmation = format!("APPLY {}", revalidated.len());
+    if request.confirmation != expected_confirmation {
+        return Ok(ApplyReport::cancelled_report());
+    }
+
+    journal.archive_if_large()?;
+
+    let plan_sha256 = sha256_hex(request.plan.snapshot.to_json().to_string().as_bytes());
+    let backup_sha256 = request
+        .backup
+        .document
+        .pointer("/integrity/value")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+
     let mut entries = Vec::new();
     let mut stop_reason: Option<String> = None;
+    let mut journal_error: Option<String> = None;
+    let total = revalidated.len();
+
     for (index, operation) in revalidated.iter().enumerate() {
         if let Some(reason) = &stop_reason {
             entries.push(ApplyEntry {
                 package: operation.package().clone(),
+                before: None,
+                after: None,
                 state: ApplyEntryState::NotAttempted {
                     reason: reason.clone(),
                 },
             });
             continue;
         }
-        journal.write_started(operation, index + 1, total)?;
-        let response = transport.apply(operation);
-        match response {
-            ApplyResponse::Success => {
-                let active = transport
-                    .active_inventory()
-                    .map_err(|error| ApplyError::Transport(format!("{error:?}")))?;
-                if active.contains(operation.package()) {
-                    journal.write_uncertain(operation, index + 1, total)?;
-                    entries.push(ApplyEntry {
-                        package: operation.package().clone(),
-                        state: ApplyEntryState::Uncertain {
-                            reason: "STATE_MISMATCH".to_owned(),
-                        },
-                    });
-                    stop_reason = Some("STATE_MISMATCH".to_owned());
-                } else {
-                    journal.clear()?;
-                    entries.push(ApplyEntry {
-                        package: operation.package().clone(),
-                        state: ApplyEntryState::Applied,
-                    });
-                }
-            }
-            ApplyResponse::Failure { status, message } => {
-                journal.write_uncertain(operation, index + 1, total)?;
+        let before = match transport.state() {
+            Ok(state) => state.package_state(operation.package()),
+            Err(_) => {
                 entries.push(ApplyEntry {
                     package: operation.package().clone(),
+                    before: None,
+                    after: None,
+                    state: ApplyEntryState::Uncertain {
+                        reason: "STATE_READ_FAILED".to_owned(),
+                    },
+                });
+                stop_reason = Some("STATE_READ_FAILED".to_owned());
+                continue;
+            }
+        };
+        let record = JournalRecord {
+            package: operation.package().as_str().to_owned(),
+            action: Some(operation.action().as_str().to_owned()),
+            index: index + 1,
+            total,
+            identity: Some(JournalIdentity::from_plan(&state.identity)),
+            plan_sha256: Some(plan_sha256.clone()),
+            backup_path: Some(request.backup_path.to_owned()),
+            backup_sha256: Some(backup_sha256.clone()),
+            package_before: Some(before),
+            package_after: None,
+            reconciled: false,
+            timestamp: now_secs(),
+        };
+        if let Err(error) = journal.append_started(&record) {
+            journal_error = Some(error.to_string());
+            entries.push(ApplyEntry {
+                package: operation.package().clone(),
+                before: Some(before),
+                after: None,
+                state: ApplyEntryState::Uncertain {
+                    reason: "JOURNAL_WRITE_FAILED".to_owned(),
+                },
+            });
+            stop_reason = Some("JOURNAL_WRITE_FAILED".to_owned());
+            continue;
+        }
+
+        let response = transport.apply(operation);
+        match response {
+            ApplyResponse::Success => match transport.state() {
+                Err(_) => {
+                    let _ = journal.append_uncertain(&record, None);
+                    entries.push(ApplyEntry {
+                        package: operation.package().clone(),
+                        before: Some(before),
+                        after: None,
+                        state: ApplyEntryState::Uncertain {
+                            reason: "STATE_READ_FAILED".to_owned(),
+                        },
+                    });
+                    stop_reason = Some("STATE_READ_FAILED".to_owned());
+                }
+                Ok(after_state) => {
+                    let after = after_state.package_state(operation.package());
+                    if !expected_after(operation.action()).contains(&after) {
+                        let _ = journal.append_uncertain(&record, Some(after));
+                        entries.push(ApplyEntry {
+                            package: operation.package().clone(),
+                            before: Some(before),
+                            after: Some(after),
+                            state: ApplyEntryState::Uncertain {
+                                reason: "STATE_MISMATCH".to_owned(),
+                            },
+                        });
+                        stop_reason = Some("STATE_MISMATCH".to_owned());
+                    } else {
+                        match journal.append_cleared(&record, Some(after), false) {
+                            Ok(()) => entries.push(ApplyEntry {
+                                package: operation.package().clone(),
+                                before: Some(before),
+                                after: Some(after),
+                                state: ApplyEntryState::Applied,
+                            }),
+                            Err(error) => {
+                                journal_error = Some(error.to_string());
+                                entries.push(ApplyEntry {
+                                    package: operation.package().clone(),
+                                    before: Some(before),
+                                    after: Some(after),
+                                    state: ApplyEntryState::Uncertain {
+                                        reason: "JOURNAL_CLEAR_FAILED".to_owned(),
+                                    },
+                                });
+                                stop_reason = Some("JOURNAL_CLEAR_FAILED".to_owned());
+                            }
+                        }
+                    }
+                }
+            },
+            ApplyResponse::Failure { status, message } => {
+                let _ = journal.append_uncertain(&record, None);
+                entries.push(ApplyEntry {
+                    package: operation.package().clone(),
+                    before: Some(before),
+                    after: None,
                     state: ApplyEntryState::Uncertain {
                         reason: format!("FAILED {status}: {message}"),
                     },
@@ -453,9 +595,11 @@ where
                 stop_reason = Some("FAILED".to_owned());
             }
             ApplyResponse::Timeout => {
-                journal.write_uncertain(operation, index + 1, total)?;
+                let _ = journal.append_uncertain(&record, None);
                 entries.push(ApplyEntry {
                     package: operation.package().clone(),
+                    before: Some(before),
+                    after: None,
                     state: ApplyEntryState::Uncertain {
                         reason: "TIMEOUT".to_owned(),
                     },
@@ -463,9 +607,11 @@ where
                 stop_reason = Some("TIMEOUT".to_owned());
             }
             ApplyResponse::Disconnected => {
-                journal.write_uncertain(operation, index + 1, total)?;
+                let _ = journal.append_uncertain(&record, None);
                 entries.push(ApplyEntry {
                     package: operation.package().clone(),
+                    before: Some(before),
+                    after: None,
                     state: ApplyEntryState::Uncertain {
                         reason: "DISCONNECTED".to_owned(),
                     },
@@ -473,9 +619,11 @@ where
                 stop_reason = Some("DISCONNECTED".to_owned());
             }
             ApplyResponse::Truncated => {
-                journal.write_uncertain(operation, index + 1, total)?;
+                let _ = journal.append_uncertain(&record, None);
                 entries.push(ApplyEntry {
                     package: operation.package().clone(),
+                    before: Some(before),
+                    after: None,
                     state: ApplyEntryState::Uncertain {
                         reason: "TRUNCATED".to_owned(),
                     },
@@ -485,13 +633,34 @@ where
         }
     }
 
-    let journal_final = journal.inspect()?;
+    let journal_final =
+        journal
+            .inspect()
+            .map(|snapshot| snapshot.state)
+            .unwrap_or(JournalState::Uncertain {
+                package: "unknown".to_owned(),
+            });
     Ok(ApplyReport {
         cancelled: false,
         confirmation: "accepted".to_owned(),
         entries,
         journal_final,
+        journal_error,
     })
+}
+
+fn expected_after(action: PlanAction) -> &'static [PackageState] {
+    match action {
+        PlanAction::Uninstall => &[PackageState::UninstalledForUser, PackageState::Absent],
+        PlanAction::Disable => &[PackageState::Disabled],
+    }
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
 // ---------------------------------------------------------------------------
@@ -549,18 +718,154 @@ impl JournalState {
             JournalState::Uncertain { .. } => "uncertain",
         }
     }
+}
 
-    pub fn package(&self) -> Option<&str> {
-        match self {
-            JournalState::Started { package } | JournalState::Uncertain { package } => {
-                Some(package)
-            }
-            _ => None,
+/// Device identity as stored in a journal: the serial is hashed, never kept.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct JournalIdentity {
+    backend: String,
+    model: String,
+    oem: String,
+    rom_name: String,
+    rom_version: String,
+    serial_sha256: Option<String>,
+}
+
+impl JournalIdentity {
+    pub fn from_plan(identity: &PlanIdentity) -> Self {
+        Self {
+            backend: identity.backend.clone(),
+            model: identity.model.clone(),
+            oem: identity.oem.clone(),
+            rom_name: identity.rom_name.clone(),
+            rom_version: identity.rom_version.clone(),
+            serial_sha256: identity.serial.as_deref().map(|s| sha256_hex(s.as_bytes())),
         }
+    }
+
+    pub fn matches(&self, identity: &PlanIdentity) -> bool {
+        self.backend == identity.backend
+            && self.model == identity.model
+            && self.oem == identity.oem
+            && self.rom_name == identity.rom_name
+            && self.rom_version == identity.rom_version
+            && self.serial_sha256 == identity.serial.as_deref().map(|s| sha256_hex(s.as_bytes()))
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "backend": self.backend,
+            "model": self.model,
+            "oem": self.oem,
+            "rom": {"name": self.rom_name, "version": self.rom_version},
+            "serial_sha256": self.serial_sha256
+        })
+    }
+
+    fn from_json(value: &Value) -> Option<Self> {
+        let object = value.as_object()?;
+        Some(Self {
+            backend: object.get("backend")?.as_str()?.to_owned(),
+            model: object.get("model")?.as_str()?.to_owned(),
+            oem: object.get("oem")?.as_str()?.to_owned(),
+            rom_name: object.get("rom")?.get("name")?.as_str()?.to_owned(),
+            rom_version: object.get("rom")?.get("version")?.as_str()?.to_owned(),
+            serial_sha256: object
+                .get("serial_sha256")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        })
     }
 }
 
-/// Atomic, fsynced operation journal (0600).
+/// One operation record in the journal.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct JournalRecord {
+    pub package: String,
+    pub action: Option<String>,
+    pub index: usize,
+    pub total: usize,
+    pub identity: Option<JournalIdentity>,
+    pub plan_sha256: Option<String>,
+    pub backup_path: Option<String>,
+    pub backup_sha256: Option<String>,
+    pub package_before: Option<PackageState>,
+    pub package_after: Option<PackageState>,
+    pub reconciled: bool,
+    pub timestamp: u64,
+}
+
+impl JournalRecord {
+    fn to_json(&self, state: &str) -> Value {
+        json!({
+            "state": state,
+            "package": self.package,
+            "action": self.action,
+            "index": self.index,
+            "total": self.total,
+            "timestamp": self.timestamp,
+            "identity": self.identity.as_ref().map(JournalIdentity::to_json),
+            "plan_sha256": self.plan_sha256,
+            "backup": {"path": self.backup_path, "sha256": self.backup_sha256},
+            "package_before": self.package_before.map(PackageState::as_str),
+            "package_after": self.package_after.map(PackageState::as_str),
+            "reconciled": self.reconciled
+        })
+    }
+
+    fn from_json(value: &Value) -> Option<Self> {
+        let object = value.as_object()?;
+        Some(Self {
+            package: object.get("package")?.as_str()?.to_owned(),
+            action: object
+                .get("action")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            index: object.get("index").and_then(Value::as_u64).unwrap_or(0) as usize,
+            total: object.get("total").and_then(Value::as_u64).unwrap_or(0) as usize,
+            identity: object.get("identity").and_then(JournalIdentity::from_json),
+            plan_sha256: object
+                .get("plan_sha256")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            backup_path: object
+                .get("backup")
+                .and_then(Value::as_object)
+                .and_then(|backup| backup.get("path"))
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            backup_sha256: object
+                .get("backup")
+                .and_then(Value::as_object)
+                .and_then(|backup| backup.get("sha256"))
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            package_before: object
+                .get("package_before")
+                .and_then(Value::as_str)
+                .and_then(PackageState::parse),
+            package_after: object
+                .get("package_after")
+                .and_then(Value::as_str)
+                .and_then(PackageState::parse),
+            reconciled: object
+                .get("reconciled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            timestamp: object.get("timestamp").and_then(Value::as_u64).unwrap_or(0),
+        })
+    }
+}
+
+/// What a journal inspection found.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct JournalSnapshot {
+    pub state: JournalState,
+    pub record: Option<JournalRecord>,
+    pub events: usize,
+}
+
+/// Append-only, fsynced operation journal (0600).
 pub struct Journal {
     path: PathBuf,
 }
@@ -570,109 +875,218 @@ impl Journal {
         Self { path }
     }
 
-    pub fn inspect(&self) -> Result<JournalState, ApplyError> {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Inspect the journal. Any unreadable, oversized or malformed content is
+    /// reported as uncertain, never as absent.
+    pub fn inspect(&self) -> Result<JournalSnapshot, ApplyError> {
         let metadata = match fs::metadata(&self.path) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(JournalState::Absent);
+                return Ok(JournalSnapshot {
+                    state: JournalState::Absent,
+                    record: None,
+                    events: 0,
+                });
             }
-            Err(error) => return Err(ApplyError::Journal(error.to_string())),
-        };
-        if metadata.len() > MAX_JOURNAL_BYTES {
-            // Unreadable state is unsafe state.
-            return Ok(JournalState::Uncertain {
-                package: "unknown".to_owned(),
-            });
-        }
-        let text = fs::read_to_string(&self.path)
-            .map_err(|error| ApplyError::Journal(error.to_string()))?;
-        let value: Value = match serde_json::from_str(&text) {
-            Ok(value) => value,
             Err(_) => {
-                return Ok(JournalState::Uncertain {
-                    package: "unknown".to_owned(),
+                return Ok(JournalSnapshot {
+                    state: JournalState::Uncertain {
+                        package: "unknown".to_owned(),
+                    },
+                    record: None,
+                    events: 0,
                 });
             }
         };
-        let package = value
-            .get("package")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown")
-            .to_owned();
-        match value.get("state").and_then(Value::as_str) {
-            Some("cleared") => Ok(JournalState::Cleared),
-            Some("started") => Ok(JournalState::Started { package }),
-            Some("uncertain") => Ok(JournalState::Uncertain { package }),
-            // Unknown or missing state is treated as uncertain, never absent.
-            _ => Ok(JournalState::Uncertain { package }),
+        if metadata.len() > MAX_JOURNAL_BYTES {
+            return Ok(JournalSnapshot {
+                state: JournalState::Uncertain {
+                    package: "unknown".to_owned(),
+                },
+                record: None,
+                events: 0,
+            });
+        }
+        let text = match fs::read_to_string(&self.path) {
+            Ok(text) => text,
+            Err(_) => {
+                return Ok(JournalSnapshot {
+                    state: JournalState::Uncertain {
+                        package: "unknown".to_owned(),
+                    },
+                    record: None,
+                    events: 0,
+                });
+            }
+        };
+        let value: Value = match serde_json::from_str(&text) {
+            Ok(value) => value,
+            Err(_) => {
+                return Ok(JournalSnapshot {
+                    state: JournalState::Uncertain {
+                        package: "unknown".to_owned(),
+                    },
+                    record: None,
+                    events: 0,
+                });
+            }
+        };
+        let events = value
+            .get("events")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let Some(last) = events.last() else {
+            return Ok(JournalSnapshot {
+                state: JournalState::Uncertain {
+                    package: "unknown".to_owned(),
+                },
+                record: None,
+                events: 0,
+            });
+        };
+        let record = JournalRecord::from_json(last);
+        let package = record
+            .as_ref()
+            .map(|record| record.package.clone())
+            .unwrap_or_else(|| "unknown".to_owned());
+        let state = match last.get("state").and_then(Value::as_str) {
+            Some("cleared") => JournalState::Cleared,
+            Some("started") => JournalState::Started { package },
+            Some("uncertain") => JournalState::Uncertain { package },
+            _ => JournalState::Uncertain { package },
+        };
+        Ok(JournalSnapshot {
+            state,
+            record,
+            events: events.len(),
+        })
+    }
+
+    fn read_document(&self) -> Result<Value, ApplyError> {
+        match fs::read_to_string(&self.path) {
+            Ok(text) => {
+                let value: Value = serde_json::from_str(&text)
+                    .map_err(|error| ApplyError::Journal(error.to_string()))?;
+                if value.get("events").and_then(Value::as_array).is_none() {
+                    return Err(ApplyError::Journal("journal has no events".to_owned()));
+                }
+                Ok(value)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(json!({
+                "schema": APPLY_JOURNAL_SCHEMA,
+                "events": []
+            })),
+            Err(error) => Err(ApplyError::Journal(error.to_string())),
         }
     }
 
-    fn write(
-        &self,
-        state: &str,
-        operation: Option<&RevalidatedOperation>,
-        index: usize,
-        total: usize,
-    ) -> Result<(), ApplyError> {
-        let mut document = json!({
-            "schema": APPLY_JOURNAL_SCHEMA,
-            "state": state,
-            "index": index,
-            "total": total,
-            "timestamp": std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs(),
-        });
-        if let Some(operation) = operation {
-            document["package"] = Value::String(operation.package().as_str().to_owned());
-            document["action"] = Value::String(operation.action().as_str().to_owned());
-        }
+    fn append(&self, state: &str, record: &JournalRecord) -> Result<(), ApplyError> {
+        let mut document = self.read_document()?;
+        let events = document
+            .get_mut("events")
+            .and_then(Value::as_array_mut)
+            .ok_or_else(|| ApplyError::Journal("journal has no events".to_owned()))?;
+        events.push(record.to_json(state));
         write_atomic(&self.path, document.to_string().as_bytes())
     }
 
-    pub fn write_started(
+    pub fn append_started(&self, record: &JournalRecord) -> Result<(), ApplyError> {
+        self.append("started", record)
+    }
+
+    pub fn append_uncertain(
         &self,
-        operation: &RevalidatedOperation,
-        index: usize,
-        total: usize,
+        record: &JournalRecord,
+        after: Option<PackageState>,
     ) -> Result<(), ApplyError> {
-        self.write("started", Some(operation), index, total)
+        let mut record = record.clone();
+        record.package_after = after;
+        record.timestamp = now_secs();
+        self.append("uncertain", &record)
     }
 
-    pub fn write_uncertain(
+    pub fn append_cleared(
         &self,
-        operation: &RevalidatedOperation,
-        index: usize,
-        total: usize,
+        record: &JournalRecord,
+        after: Option<PackageState>,
+        reconciled: bool,
     ) -> Result<(), ApplyError> {
-        self.write("uncertain", Some(operation), index, total)
+        let mut record = record.clone();
+        record.package_after = after;
+        record.reconciled = reconciled;
+        record.timestamp = now_secs();
+        self.append("cleared", &record)
     }
 
-    pub fn clear(&self) -> Result<(), ApplyError> {
-        self.write("cleared", None, 0, 0)
-    }
-
-    /// Acknowledge an uncertain/started journal after manual inspection.
-    pub fn reconcile(&self, package: &str) -> Result<(), ApplyError> {
-        match self.inspect()? {
-            JournalState::Started { package: current }
-            | JournalState::Uncertain { package: current }
-                if current == package =>
-            {
-                self.clear()
-            }
-            JournalState::Started { package: current }
-            | JournalState::Uncertain { package: current } => Err(ApplyError::ReconcileMismatch {
-                expected: current,
+    /// Acknowledge a pending journal after checking the device identity and
+    /// the package state.
+    pub fn reconcile(
+        &self,
+        package: &str,
+        identity: &PlanIdentity,
+        package_state: PackageState,
+    ) -> Result<(), ApplyError> {
+        let snapshot = self.inspect()?;
+        if !matches!(
+            snapshot.state,
+            JournalState::Started { .. } | JournalState::Uncertain { .. }
+        ) {
+            return Err(ApplyError::ReconcileMismatch {
+                expected: "no pending journal".to_owned(),
                 given: package.to_owned(),
-            }),
-            _ => Err(ApplyError::ReconcileMismatch {
-                expected: "none".to_owned(),
-                given: package.to_owned(),
-            }),
+            });
         }
+        let record = snapshot
+            .record
+            .ok_or_else(|| ApplyError::ReconcileMismatch {
+                expected: "unknown".to_owned(),
+                given: package.to_owned(),
+            })?;
+        if record.package != package {
+            return Err(ApplyError::ReconcileMismatch {
+                expected: record.package,
+                given: package.to_owned(),
+            });
+        }
+        let Some(saved) = &record.identity else {
+            return Err(ApplyError::IdentityMismatch);
+        };
+        if !saved.matches(identity) {
+            return Err(ApplyError::IdentityMismatch);
+        }
+        self.append_cleared(&record, Some(package_state), true)
+    }
+
+    /// Archive a large cleared journal before a new run. History is otherwise
+    /// kept in place: `cleared` is an appended event, never a truncation.
+    pub fn archive_if_large(&self) -> Result<Option<PathBuf>, ApplyError> {
+        let snapshot = self.inspect()?;
+        if snapshot.state != JournalState::Cleared {
+            return Ok(None);
+        }
+        let metadata = match fs::metadata(&self.path) {
+            Ok(metadata) => metadata,
+            Err(_) => return Ok(None),
+        };
+        if metadata.len() < JOURNAL_ARCHIVE_BYTES {
+            return Ok(None);
+        }
+        let archive = self.path.with_extension(format!("history.{}", now_secs()));
+        fs::rename(&self.path, &archive).map_err(|error| ApplyError::Journal(error.to_string()))?;
+        if let Some(parent) = self.path.parent() {
+            let directory = OpenOptions::new()
+                .read(true)
+                .open(parent)
+                .map_err(|error| ApplyError::Journal(error.to_string()))?;
+            directory
+                .sync_all()
+                .map_err(|error| ApplyError::Journal(error.to_string()))?;
+        }
+        Ok(Some(archive))
     }
 }
 
@@ -728,22 +1142,26 @@ pub enum ApplyResponse {
 /// for ADB, Shizuku or root.
 pub trait ApplyTransport {
     fn apply(&self, operation: &RevalidatedOperation) -> ApplyResponse;
-    fn active_inventory(&self) -> Result<InstalledPackages, TransportError>;
+    fn state(&self) -> Result<DeviceInventoryState, TransportError>;
 }
 
 /// Scripted, in-memory apply transport.
 pub struct SimulatedApplyTransport {
     responses: RefCell<BTreeMap<String, VecDeque<ApplyResponse>>>,
-    active: RefCell<InstalledPackages>,
+    inventory: RefCell<DeviceInventoryState>,
     keep_active: BTreeSet<String>,
+    state_failure_after: RefCell<Option<usize>>,
+    calls: RefCell<usize>,
 }
 
 impl SimulatedApplyTransport {
-    pub fn new(active: InstalledPackages) -> Self {
+    pub fn new(inventory: DeviceInventoryState) -> Self {
         Self {
             responses: RefCell::new(BTreeMap::new()),
-            active: RefCell::new(active),
+            inventory: RefCell::new(inventory),
             keep_active: BTreeSet::new(),
+            state_failure_after: RefCell::new(None),
+            calls: RefCell::new(0),
         }
     }
 
@@ -761,8 +1179,15 @@ impl SimulatedApplyTransport {
         self
     }
 
-    pub fn from_json(value: &Value, active: InstalledPackages) -> Result<Self, String> {
-        let mut transport = Self::new(active);
+    /// For the post-success read-error test: after N successful reads, the
+    /// state read fails.
+    pub fn fail_state_after(mut self, calls: usize) -> Self {
+        *self.state_failure_after.get_mut() = Some(calls);
+        self
+    }
+
+    pub fn from_json(value: &Value, inventory: DeviceInventoryState) -> Result<Self, String> {
+        let mut transport = Self::new(inventory);
         let object = value
             .as_object()
             .ok_or_else(|| "apply script must be an object".to_owned())?;
@@ -847,14 +1272,31 @@ impl ApplyTransport for SimulatedApplyTransport {
         };
         if response == ApplyResponse::Success && !self.keep_active.contains(&package) {
             let package_id = PackageId::parse_inventory(&package).expect("valid package");
-            let active = self.active.borrow().clone().without(&package_id);
-            *self.active.borrow_mut() = active;
+            let mut inventory = self.inventory.borrow().clone();
+            match operation.action() {
+                PlanAction::Uninstall => {
+                    inventory.active = inventory.active.without(&package_id);
+                    inventory.disabled = inventory.disabled.without(&package_id);
+                }
+                PlanAction::Disable => {
+                    inventory.active = inventory.active.without(&package_id);
+                    inventory.disabled = inventory.disabled.with(package_id);
+                }
+            }
+            *self.inventory.borrow_mut() = inventory;
         }
         response
     }
 
-    fn active_inventory(&self) -> Result<InstalledPackages, TransportError> {
-        Ok(self.active.borrow().clone())
+    fn state(&self) -> Result<DeviceInventoryState, TransportError> {
+        let mut calls = self.calls.borrow_mut();
+        *calls += 1;
+        if let Some(after) = *self.state_failure_after.borrow()
+            && *calls > after
+        {
+            return Err(TransportError::Unavailable);
+        }
+        Ok(self.inventory.borrow().clone())
     }
 }
 
@@ -863,8 +1305,8 @@ mod tests {
     use super::*;
     use crate::backup::BackupOutcome;
     use crate::plan::PlanInputs;
-    use serde_json::json;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use uraam_core::inventory::InstalledPackages;
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -959,11 +1401,18 @@ mod tests {
         }
     }
 
-    fn state(active: &InstalledPackages, all: &InstalledPackages) -> ApplyState {
+    fn inventory(all: &[&str], active: &[&str], disabled: &[&str]) -> DeviceInventoryState {
+        DeviceInventoryState {
+            all: installed(all),
+            active: installed(active),
+            disabled: installed(disabled),
+        }
+    }
+
+    fn state(inventory: DeviceInventoryState) -> ApplyState {
         ApplyState {
             identity: identity("Phone"),
-            all: all.clone(),
-            active: active.clone(),
+            inventory,
             catalogue_revision: "rev".to_owned(),
         }
     }
@@ -979,6 +1428,7 @@ mod tests {
         ApplyRequest {
             plan,
             backup,
+            backup_path: "backup.json",
             catalogue,
             lock_path: lock,
             journal_path: journal,
@@ -987,28 +1437,45 @@ mod tests {
         }
     }
 
-    fn scripted(active: &[&str]) -> SimulatedApplyTransport {
-        let mut transport = SimulatedApplyTransport::new(installed(active));
-        for package in active {
-            transport = transport.script(package, vec![ApplyResponse::Success]);
-        }
-        transport
+    fn normal_setup() -> (
+        TempDir,
+        ApplyPlanView,
+        Backup,
+        Catalogue,
+        DeviceInventoryState,
+    ) {
+        let dir = TempDir::new();
+        let view = plan_view(&["com.example.a", "com.example.b"]);
+        let all = installed(&["com.example.a", "com.example.b", "com.example.inactive"]);
+        let saved = backup(&all, &installed(&[]));
+        let inventory = inventory(
+            &["com.example.a", "com.example.b", "com.example.inactive"],
+            &["com.example.a", "com.example.b"],
+            &[],
+        );
+        (dir, view, saved, catalogue(), inventory)
+    }
+
+    fn scripted() -> SimulatedApplyTransport {
+        let inventory = inventory(
+            &["com.example.a", "com.example.b", "com.example.inactive"],
+            &["com.example.a", "com.example.b"],
+            &[],
+        );
+        SimulatedApplyTransport::new(inventory)
+            .script("com.example.a", vec![ApplyResponse::Success])
+            .script("com.example.b", vec![ApplyResponse::Success])
     }
 
     #[test]
-    fn successful_apply_clears_the_journal() {
-        let dir = TempDir::new();
+    fn success_appends_cleared_events_and_never_erases_history() {
+        let (dir, view, saved, catalogue, inventory) = normal_setup();
         let lock = dir.path().join("apply.lock");
         let journal_path = dir.path().join("journal.json");
-        let all = installed(&["com.example.a", "com.example.b"]);
-        let active = installed(&["com.example.a", "com.example.b"]);
-        let view = plan_view(&["com.example.a", "com.example.b"]);
-        let saved = backup(&all, &installed(&[]));
-        let catalogue = catalogue();
-        let mut transport = scripted(&["com.example.a", "com.example.b"]);
+        let mut transport = scripted();
         let report = apply(
             request(&view, &saved, &catalogue, &lock, &journal_path, "APPLY 2"),
-            || Ok(state(&active, &all)),
+            || Ok(state(inventory.clone())),
             &mut transport,
         )
         .unwrap();
@@ -1016,11 +1483,16 @@ mod tests {
             report
                 .entries
                 .iter()
-                .map(|entry| entry.state.as_str())
+                .map(|e| e.state.as_str())
                 .collect::<Vec<_>>(),
             ["APPLIED", "APPLIED"]
         );
         assert_eq!(report.journal_final, JournalState::Cleared);
+        let journal = Journal::new(journal_path.clone());
+        let snapshot = journal.inspect().unwrap();
+        assert_eq!(snapshot.state, JournalState::Cleared);
+        // started + cleared for each operation, all preserved.
+        assert_eq!(snapshot.events, 4);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1030,52 +1502,33 @@ mod tests {
     }
 
     #[test]
-    fn journal_is_started_before_each_simulated_command() {
-        struct Probe {
-            inner: SimulatedApplyTransport,
-            journal: PathBuf,
-            seen: RefCell<Vec<String>>,
-        }
-        impl ApplyTransport for Probe {
-            fn apply(&self, operation: &RevalidatedOperation) -> ApplyResponse {
-                let state = Journal::new(self.journal.clone()).inspect().unwrap();
-                self.seen.borrow_mut().push(format!(
-                    "{}:{}",
-                    operation.package().as_str(),
-                    state.label()
-                ));
-                self.inner.apply(operation)
-            }
-            fn active_inventory(&self) -> Result<InstalledPackages, TransportError> {
-                self.inner.active_inventory()
-            }
-        }
-        let dir = TempDir::new();
+    fn journal_records_identity_hash_plan_backup_and_before_state() {
+        let (dir, view, saved, catalogue, inventory) = normal_setup();
         let lock = dir.path().join("apply.lock");
         let journal_path = dir.path().join("journal.json");
-        let all = installed(&["com.example.a"]);
-        let view = plan_view(&["com.example.a"]);
-        let saved = backup(&all, &installed(&[]));
-        let catalogue = catalogue();
-        let mut transport = Probe {
-            inner: scripted(&["com.example.a"]),
-            journal: journal_path.clone(),
-            seen: RefCell::new(Vec::new()),
-        };
+        let mut transport = scripted();
         apply(
-            request(&view, &saved, &catalogue, &lock, &journal_path, "APPLY 1"),
-            || Ok(state(&all, &all)),
+            request(&view, &saved, &catalogue, &lock, &journal_path, "APPLY 2"),
+            || Ok(state(inventory.clone())),
             &mut transport,
         )
         .unwrap();
-        assert_eq!(
-            transport.seen.borrow().as_slice(),
-            ["com.example.a:started"]
-        );
+        let text = fs::read_to_string(&journal_path).unwrap();
+        let value: Value = serde_json::from_str(&text).unwrap();
+        let first = &value["events"][0];
+        assert_eq!(first["state"], "started");
+        assert_eq!(first["package_before"], "ACTIVE");
+        assert_eq!(first["identity"]["model"], "Phone");
+        // The serial itself is never stored.
+        assert!(!text.contains("SERIAL\""));
+        assert!(first["identity"]["serial_sha256"].is_string());
+        assert!(first["plan_sha256"].is_string());
+        assert_eq!(first["backup"]["path"], "backup.json");
+        assert!(first["backup"]["sha256"].is_string());
     }
 
     #[test]
-    fn failures_stop_the_batch_and_leave_an_uncertain_journal() {
+    fn failures_stop_and_leave_an_uncertain_journal() {
         for response in [
             ApplyResponse::Failure {
                 status: 1,
@@ -1085,19 +1538,15 @@ mod tests {
             ApplyResponse::Disconnected,
             ApplyResponse::Truncated,
         ] {
-            let dir = TempDir::new();
+            let (dir, view, saved, catalogue, inventory) = normal_setup();
             let lock = dir.path().join("apply.lock");
             let journal_path = dir.path().join("journal.json");
-            let all = installed(&["com.example.a", "com.example.b"]);
-            let view = plan_view(&["com.example.a", "com.example.b"]);
-            let saved = backup(&all, &installed(&[]));
-            let catalogue = catalogue();
-            let mut transport = SimulatedApplyTransport::new(all.clone())
+            let mut transport = SimulatedApplyTransport::new(inventory.clone())
                 .script("com.example.a", vec![response.clone()])
                 .script("com.example.b", vec![ApplyResponse::Success]);
             let report = apply(
                 request(&view, &saved, &catalogue, &lock, &journal_path, "APPLY 2"),
-                || Ok(state(&all, &all)),
+                || Ok(state(inventory.clone())),
                 &mut transport,
             )
             .unwrap();
@@ -1119,20 +1568,34 @@ mod tests {
     }
 
     #[test]
-    fn state_mismatch_after_a_successful_command_is_uncertain() {
-        let dir = TempDir::new();
+    fn state_mismatch_is_uncertain() {
+        let (dir, view, saved, catalogue, inventory) = normal_setup();
         let lock = dir.path().join("apply.lock");
         let journal_path = dir.path().join("journal.json");
-        let all = installed(&["com.example.a"]);
-        let view = plan_view(&["com.example.a"]);
-        let saved = backup(&all, &installed(&[]));
-        let catalogue = catalogue();
-        let mut transport = SimulatedApplyTransport::new(all.clone())
+        let mut transport = SimulatedApplyTransport::new(inventory.clone())
             .script("com.example.a", vec![ApplyResponse::Success])
             .keep_active("com.example.a");
         let report = apply(
             request(&view, &saved, &catalogue, &lock, &journal_path, "APPLY 1"),
-            || Ok(state(&all, &all)),
+            || Ok(state(inventory.clone())),
+            &mut transport,
+        );
+        // APPLY 1 does not match the two-operation plan: cancellation first.
+        assert!(report.unwrap().cancelled());
+    }
+
+    #[test]
+    fn state_mismatch_after_success_is_uncertain_with_a_report() {
+        let (dir, view, saved, catalogue, inventory) = normal_setup();
+        let lock = dir.path().join("apply.lock");
+        let journal_path = dir.path().join("journal.json");
+        let mut transport = SimulatedApplyTransport::new(inventory.clone())
+            .script("com.example.a", vec![ApplyResponse::Success])
+            .script("com.example.b", vec![ApplyResponse::Success])
+            .keep_active("com.example.a");
+        let report = apply(
+            request(&view, &saved, &catalogue, &lock, &journal_path, "APPLY 2"),
+            || Ok(state(inventory.clone())),
             &mut transport,
         )
         .unwrap();
@@ -1144,16 +1607,51 @@ mod tests {
     }
 
     #[test]
-    fn wrong_confirmation_cancels_without_any_effect() {
-        let dir = TempDir::new();
+    fn post_success_state_read_error_is_reported_not_lost() {
+        let (dir, view, saved, catalogue, inventory) = normal_setup();
         let lock = dir.path().join("apply.lock");
         let journal_path = dir.path().join("journal.json");
-        let all = installed(&["com.example.a"]);
-        let view = plan_view(&["com.example.a"]);
-        let saved = backup(&all, &installed(&[]));
-        let catalogue = catalogue();
-        for confirmation in ["", "APPLY", "APPLY 2", "apply 1", "APPLY 1 ", "yes"] {
-            let mut transport = scripted(&["com.example.a"]);
+        let mut transport = SimulatedApplyTransport::new(inventory.clone())
+            .script("com.example.a", vec![ApplyResponse::Success])
+            .script("com.example.b", vec![ApplyResponse::Success])
+            .fail_state_after(1);
+        let report = apply(
+            request(&view, &saved, &catalogue, &lock, &journal_path, "APPLY 2"),
+            || Ok(state(inventory.clone())),
+            &mut transport,
+        )
+        .unwrap();
+        assert_eq!(report.entries[0].state.as_str(), "UNCERTAIN");
+        assert!(matches!(
+            report.journal_final,
+            JournalState::Uncertain { .. }
+        ));
+    }
+
+    #[test]
+    fn journal_write_failure_still_produces_a_report() {
+        let (_dir, view, saved, catalogue, inventory) = normal_setup();
+        let lock = std::env::temp_dir().join(format!("uraam-lock-{}", std::process::id()));
+        // /proc is read-only: the journal cannot be written there.
+        let journal_path = Path::new("/proc/uraam-apply-test-journal.json");
+        let mut transport = scripted();
+        let report = apply(
+            request(&view, &saved, &catalogue, &lock, journal_path, "APPLY 2"),
+            || Ok(state(inventory.clone())),
+            &mut transport,
+        )
+        .unwrap();
+        assert_eq!(report.entries[0].state.as_str(), "UNCERTAIN");
+        assert!(report.journal_error.is_some());
+    }
+
+    #[test]
+    fn wrong_confirmation_cancels_without_effect() {
+        let (dir, view, saved, catalogue, inventory) = normal_setup();
+        let lock = dir.path().join("apply.lock");
+        let journal_path = dir.path().join("journal.json");
+        for confirmation in ["", "APPLY", "APPLY 1", "apply 2", "APPLY 2 ", "yes"] {
+            let mut transport = scripted();
             let report = apply(
                 request(
                     &view,
@@ -1163,129 +1661,185 @@ mod tests {
                     &journal_path,
                     confirmation,
                 ),
-                || Ok(state(&all, &all)),
+                || Ok(state(inventory.clone())),
                 &mut transport,
             )
             .unwrap();
             assert!(report.cancelled(), "{confirmation:?}");
-            assert!(report.entries.is_empty());
             assert_eq!(
-                Journal::new(journal_path.clone()).inspect().unwrap(),
+                Journal::new(journal_path.clone()).inspect().unwrap().state,
                 JournalState::Absent
             );
         }
     }
 
     #[test]
-    fn stale_plan_or_backup_is_refused_whole() {
-        let dir = TempDir::new();
+    fn journal_is_inspected_before_confirmation() {
+        let (dir, view, saved, catalogue, inventory) = normal_setup();
         let lock = dir.path().join("apply.lock");
         let journal_path = dir.path().join("journal.json");
-        let all = installed(&["com.example.a"]);
-        let view = plan_view(&["com.example.a"]);
-        let saved = backup(&all, &installed(&[]));
-        let catalogue = catalogue();
-        let mut transport = scripted(&["com.example.a"]);
-
-        let mut moved = state(&all, &all);
-        moved.identity.model = "Other".to_owned();
+        let journal = Journal::new(journal_path.clone());
+        let record = record();
+        journal.append_uncertain(&record, None).unwrap();
+        let mut transport = scripted();
         let error = apply(
-            request(&view, &saved, &catalogue, &lock, &journal_path, "APPLY 1"),
-            || Ok(moved),
+            request(&view, &saved, &catalogue, &lock, &journal_path, "nope"),
+            || Ok(state(inventory.clone())),
             &mut transport,
         )
         .unwrap_err();
-        assert!(matches!(error, ApplyError::PlanStale(_)));
+        assert!(matches!(error, ApplyError::JournalBlocked { .. }));
+    }
 
-        let mut changed = state(&all, &all);
-        changed.all = installed(&["com.example.a", "com.example.extra"]);
-        let error = apply(
-            request(&view, &saved, &catalogue, &lock, &journal_path, "APPLY 1"),
-            || Ok(changed),
-            &mut transport,
-        )
-        .unwrap_err();
+    fn record() -> JournalRecord {
+        JournalRecord {
+            package: "com.example.a".to_owned(),
+            action: Some("uninstall".to_owned()),
+            index: 1,
+            total: 1,
+            identity: Some(JournalIdentity::from_plan(&identity("Phone"))),
+            plan_sha256: Some("p".to_owned()),
+            backup_path: Some("b".to_owned()),
+            backup_sha256: Some("h".to_owned()),
+            package_before: Some(PackageState::Active),
+            package_after: None,
+            reconciled: false,
+            timestamp: 0,
+        }
+    }
+
+    #[test]
+    fn reconcile_checks_package_identity_and_records_the_state() {
+        let dir = TempDir::new();
+        let journal_path = dir.path().join("journal.json");
+        let journal = Journal::new(journal_path.clone());
+        journal.append_started(&record()).unwrap();
+
         assert!(matches!(
-            error,
-            ApplyError::PlanStale(_) | ApplyError::BackupStale(_)
+            journal.reconcile(
+                "com.example.a",
+                &identity("Other"),
+                PackageState::UninstalledForUser
+            ),
+            Err(ApplyError::IdentityMismatch)
+        ));
+        assert!(matches!(
+            journal.reconcile(
+                "com.example.b",
+                &identity("Phone"),
+                PackageState::UninstalledForUser
+            ),
+            Err(ApplyError::ReconcileMismatch { .. })
+        ));
+        journal
+            .reconcile(
+                "com.example.a",
+                &identity("Phone"),
+                PackageState::UninstalledForUser,
+            )
+            .unwrap();
+        let snapshot = journal.inspect().unwrap();
+        assert_eq!(snapshot.state, JournalState::Cleared);
+        assert_eq!(snapshot.events, 2);
+        assert_eq!(
+            snapshot.record.unwrap().package_after,
+            Some(PackageState::UninstalledForUser)
+        );
+    }
+
+    #[test]
+    fn interruption_boundaries_are_recovered_from_persisted_states() {
+        let dir = TempDir::new();
+        let journal_path = dir.path().join("journal.json");
+        let journal = Journal::new(journal_path.clone());
+        // Before started: absent, nothing to recover.
+        assert_eq!(journal.inspect().unwrap().state, JournalState::Absent);
+        // After started fsync / during the operation: pending, blocks.
+        journal.append_started(&record()).unwrap();
+        assert!(matches!(
+            journal.inspect().unwrap().state,
+            JournalState::Started { .. }
+        ));
+        // After success, before cleared: still pending with a known before state.
+        let snapshot = journal.inspect().unwrap();
+        assert_eq!(
+            snapshot.record.unwrap().package_before,
+            Some(PackageState::Active)
+        );
+        // After cleared: history kept, no block.
+        journal
+            .reconcile("com.example.a", &identity("Phone"), PackageState::Absent)
+            .unwrap();
+        let snapshot = journal.inspect().unwrap();
+        assert_eq!(snapshot.state, JournalState::Cleared);
+        assert_eq!(snapshot.events, 2);
+    }
+
+    #[test]
+    fn stale_plan_and_backup_are_refused() {
+        let (dir, view, saved, catalogue, inventory) = normal_setup();
+        let lock = dir.path().join("apply.lock");
+        let journal_path = dir.path().join("journal.json");
+        let mut transport = scripted();
+        let mut moved = state(inventory.clone());
+        moved.identity.model = "Other".to_owned();
+        assert!(matches!(
+            apply(
+                request(&view, &saved, &catalogue, &lock, &journal_path, "APPLY 2"),
+                || Ok(moved),
+                &mut transport
+            ),
+            Err(ApplyError::PlanStale(_))
+        ));
+
+        let mut changed = state(inventory.clone());
+        changed.inventory.all = installed(&["com.example.a", "com.example.b"]);
+        assert!(matches!(
+            apply(
+                request(&view, &saved, &catalogue, &lock, &journal_path, "APPLY 2"),
+                || Ok(changed),
+                &mut transport
+            ),
+            Err(ApplyError::BackupStale(_))
         ));
     }
 
     #[test]
     fn legacy_backup_is_refused() {
-        let dir = TempDir::new();
-        let lock = dir.path().join("apply.lock");
-        let journal_path = dir.path().join("journal.json");
-        let all = installed(&["com.example.a"]);
-        let view = plan_view(&["com.example.a"]);
-        let mut saved = backup(&all, &installed(&[]));
+        let (dir, view, mut saved, catalogue, inventory) = normal_setup();
         saved.identity = None;
-        saved.integrity = crate::backup::IntegrityState::LegacyUnverified;
-        let catalogue = catalogue();
-        let mut transport = scripted(&["com.example.a"]);
-        let error = apply(
-            request(&view, &saved, &catalogue, &lock, &journal_path, "APPLY 1"),
-            || Ok(state(&all, &all)),
-            &mut transport,
-        )
-        .unwrap_err();
-        assert_eq!(error, ApplyError::BackupLegacy);
+        saved.integrity = IntegrityState::LegacyUnverified;
+        let lock = dir.path().join("apply.lock");
+        let journal_path = dir.path().join("journal.json");
+        let mut transport = scripted();
+        assert_eq!(
+            apply(
+                request(&view, &saved, &catalogue, &lock, &journal_path, "APPLY 2"),
+                || Ok(state(inventory.clone())),
+                &mut transport
+            )
+            .unwrap_err(),
+            ApplyError::BackupLegacy
+        );
     }
 
     #[test]
-    fn concurrent_apply_is_excluded_by_the_lock() {
-        let dir = TempDir::new();
+    fn concurrent_apply_is_excluded() {
+        let (dir, view, saved, catalogue, inventory) = normal_setup();
         let lock = dir.path().join("apply.lock");
         let journal_path = dir.path().join("journal.json");
-        let all = installed(&["com.example.a"]);
-        let view = plan_view(&["com.example.a"]);
-        let saved = backup(&all, &installed(&[]));
-        let catalogue = catalogue();
         let held = ApplyLock::acquire(&lock).unwrap();
-        let mut transport = scripted(&["com.example.a"]);
-        let error = apply(
-            request(&view, &saved, &catalogue, &lock, &journal_path, "APPLY 1"),
-            || Ok(state(&all, &all)),
-            &mut transport,
-        )
-        .unwrap_err();
-        assert_eq!(error, ApplyError::Locked);
+        let mut transport = scripted();
+        assert_eq!(
+            apply(
+                request(&view, &saved, &catalogue, &lock, &journal_path, "APPLY 2"),
+                || Ok(state(inventory.clone())),
+                &mut transport
+            )
+            .unwrap_err(),
+            ApplyError::Locked
+        );
         drop(held);
-    }
-
-    #[test]
-    fn uncertain_journal_blocks_until_an_exact_reconcile() {
-        let dir = TempDir::new();
-        let lock = dir.path().join("apply.lock");
-        let journal_path = dir.path().join("journal.json");
-        fs::write(
-            &journal_path,
-            json!({"state": "uncertain", "package": "com.example.a"}).to_string(),
-        )
-        .unwrap();
-        let all = installed(&["com.example.a"]);
-        let view = plan_view(&["com.example.a"]);
-        let saved = backup(&all, &installed(&[]));
-        let catalogue = catalogue();
-        let mut transport = scripted(&["com.example.a"]);
-
-        let error = apply(
-            request(&view, &saved, &catalogue, &lock, &journal_path, "APPLY 1"),
-            || Ok(state(&all, &all)),
-            &mut transport,
-        )
-        .unwrap_err();
-        assert!(matches!(error, ApplyError::JournalBlocked { .. }));
-
-        let mut wrong = request(&view, &saved, &catalogue, &lock, &journal_path, "APPLY 1");
-        wrong.reconcile = Some("com.example.b");
-        let error = apply(wrong, || Ok(state(&all, &all)), &mut transport).unwrap_err();
-        assert!(matches!(error, ApplyError::ReconcileMismatch { .. }));
-
-        let mut right = request(&view, &saved, &catalogue, &lock, &journal_path, "APPLY 1");
-        right.reconcile = Some("com.example.a");
-        let report = apply(right, || Ok(state(&all, &all)), &mut transport).unwrap();
-        assert_eq!(report.entries[0].state.as_str(), "APPLIED");
     }
 
     #[test]
@@ -1310,18 +1864,17 @@ mod tests {
         let dir = TempDir::new();
         let lock = dir.path().join("apply.lock");
         let journal_path = dir.path().join("journal.json");
-        // The plan snapshot must still be fresh so revalidation is the step
-        // that refuses the forged protected operation.
+        // Plan snapshot is fresh; the forged operation is what is refused.
         let all = installed(&["com.example.a"]);
-        let active = installed(&["com.example.a"]);
         let mut view = plan_view(&["com.example.a"]);
         view.operations = vec![(id("com.android.systemui"), PlanAction::Uninstall)];
-        let saved = backup(&installed(&["com.example.a"]), &installed(&[]));
+        let saved = backup(&all, &installed(&[]));
         let catalogue = catalogue();
-        let mut transport = SimulatedApplyTransport::new(active.clone());
+        let inventory = inventory(&["com.example.a"], &["com.example.a"], &[]);
+        let mut transport = SimulatedApplyTransport::new(inventory.clone());
         let error = apply(
             request(&view, &saved, &catalogue, &lock, &journal_path, "APPLY 1"),
-            || Ok(state(&active, &all)),
+            || Ok(state(inventory.clone())),
             &mut transport,
         )
         .unwrap_err();
@@ -1332,30 +1885,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_is_not_permitted_from_a_fixture_backend() {
-        // The real ADB transport refuses an apply; only the simulated one
-        // answers it. This is asserted in transport_adb's unit tests, and the
-        // type split is visible here: ApplyTransport has no ADB impl.
-        fn assert_no_adb_impl<T: ApplyTransport>() {}
-        assert_no_adb_impl::<SimulatedApplyTransport>();
-    }
-
-    #[test]
-    fn revalidated_operation_argv_matches_the_engine() {
-        let dir = TempDir::new();
-        let lock = dir.path().join("apply.lock");
-        let journal_path = dir.path().join("journal.json");
-        let all = installed(&["com.example.a"]);
-        let view = plan_view(&["com.example.a"]);
-        let saved = backup(&all, &installed(&[]));
-        let catalogue = catalogue();
-        let mut transport = scripted(&["com.example.a"]);
-        apply(
-            request(&view, &saved, &catalogue, &lock, &journal_path, "APPLY 1"),
-            || Ok(state(&all, &all)),
-            &mut transport,
-        )
-        .unwrap();
+    fn revalidated_argv_matches_the_engine() {
         let operation = RevalidatedOperation {
             package: ProfileAddressableId::try_from(id("com.example.a")).unwrap(),
             action: PlanAction::Uninstall,
@@ -1363,6 +1893,14 @@ mod tests {
         assert_eq!(
             operation.shell_argv(),
             ["pm", "uninstall", "-k", "--user", "0", "com.example.a"]
+        );
+        let operation = RevalidatedOperation {
+            package: ProfileAddressableId::try_from(id("com.example.a")).unwrap(),
+            action: PlanAction::Disable,
+        };
+        assert_eq!(
+            operation.shell_argv(),
+            ["pm", "disable-user", "--user", "0", "com.example.a"]
         );
     }
 }

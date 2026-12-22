@@ -65,6 +65,12 @@ impl InstalledPackages {
         self
     }
 
+    /// The same inventory with one package (simulation and journal state).
+    pub fn with(mut self, package: PackageId) -> Self {
+        self.0.insert(package);
+        self
+    }
+
     pub fn len(&self) -> usize {
         self.0.len()
     }

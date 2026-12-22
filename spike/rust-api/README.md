@@ -359,10 +359,27 @@ the package to be gone → `cleared`, or `uncertain` and stop. Timeout,
 disconnection, truncation or state mismatch stop the batch with no retry; the
 report lists every package as `APPLIED`, `UNCERTAIN` or `NOT_ATTEMPTED`.
 
-**Journal recovery.** A pre-existing `started`/`uncertain` journal blocks a new
-apply. `--reconcile <package>` acknowledges it only when the package matches;
-a mismatched acknowledgement is refused. An unreadable or unknown journal is
-treated as uncertain, never as absent.
+**Journal and recovery (hardened after the step-7 audit).**
+
+- The journal is an append-only event history (`started`, `uncertain`,
+  `cleared`), never truncated by `clear()`. Every event keeps the device
+  identity (serial **hashed**, never stored), the plan hash, the backup path
+  and checksum, the precise package state before/after and a timestamp. Large
+  cleared histories are archived, not deleted.
+- A pre-existing `started`/`uncertain` journal blocks a new apply **before**
+  the confirmation is examined. `--reconcile <package>` acknowledges it only
+  when the package matches, the journal identity matches the current device,
+  and the current package state is recorded in the clearing event.
+- Package state is precise: `ACTIVE`, `DISABLED`, `UNINSTALLED_FOR_USER`
+  (still in the full inventory) or `ABSENT`, from the active, disabled and
+  `-u` inventories.
+- A failed state read after a simulated success, or a journal write failure
+  mid-chain, produces an `UNCERTAIN` entry and a report; it never becomes an
+  error that loses the state.
+- Interruption boundaries (before `started`, after a fsynced `started`, during
+  the operation, after success before `cleared`, after `cleared`) are tested
+  as persisted states: a restart blocks on pending ones and never reuses them
+  silently.
 
 **Backup prerequisite.** Apply refuses a legacy-unverified backup and a backup
 that is stale against the current identity/inventory/catalogue.
@@ -376,14 +393,17 @@ garbage confirmation.
 
 | Target | Unstripped | Stripped |
 |---|---:|---:|
-| aarch64 glibc | 5 366 760 B | **856 832 B** |
-| x86_64 glibc | 5 250 856 B | **926 616 B** |
-| aarch64 Bionic dynamic | 5 312 264 B | **828 784 B** |
+| aarch64 glibc | 5 439 856 B | **922 368 B** |
+| x86_64 glibc | 5 304 856 B | **975 768 B** |
+| aarch64 Bionic dynamic | 5 358 368 B | **865 280 B** |
 
-Timing (median): apply chain on the real device 2 645.52 ms total, 2 408.77 ms
-ADB transport, 236.74 ms outside (11 runs); fixture-driven chain 166.20 ms (50
-runs, no transport). Termux Bionic smoke of `uraam-apply` (828 784 B stripped)
-matches glibc on the report (SHA-256 identical, 2 applied); transfer removed.
+Timing (median): fixture-driven hardened chain 61.02 ms (50 runs, no
+transport). The real-device split measured in step 7 (2 645.52 ms total,
+2 408.77 ms ADB transport) predates this journal hardening and the device was
+disconnected for a re-run, so no new device timing is claimed. Termux Bionic
+smoke of the step-7 `uraam-apply` matched glibc; the hardened binary was not
+re-smoked in Termux because this preparation step forbids device mutation and
+the device is offline.
 
 ### Audit points from step 6
 
@@ -408,6 +428,29 @@ matches glibc on the report (SHA-256 identical, 2 applied); transfer removed.
 | `ENGINE_VERSION` vs `URAAM_VERSION` | Duplicated constant | Packaging (step 8) injects the version |
 | Digit-leading segment grammar difference | Reserved | Separate PR after Rom's decision |
 | `Safe-TCL-AndroidTV.json` empty apps | Reserved | Separate profile PR after Rom's decision |
+
+### Framed real test (prepared, not executed)
+
+A dedicated signed APK is committed under `test-apk/`
+(`com.uraam.test.restorable`, versionCode 1, versionName 1.0, 8 470 B,
+SHA-256 `1fef735e…`). Protocol, to run only after Rom's explicit Go:
+
+1. Install the APK, verify it is in the full and active inventories and that
+   `pm path` returns an existing APK. If any check fails, stop.
+2. Create and verify a fresh Rust backup; build a one-operation plan; confirm
+   the journal is known and archived; confirm the device identity and that Rom
+   is present; Rom types `APPLY 1`.
+3. Record the precise state before, apply one real ADB operation, re-read the
+   state independently, restore with `pm install-existing --user 0`, and
+   compare the final state to the initial one.
+4. Stop on any uncertain journal, inconsistent state, timeout, disconnect or
+   identity change: report, reconcile manually, no automatic retry, no second
+   attempt without a new Go.
+5. Keep every existing protection: revalidation under the lock, verified prior
+   backup, exact confirmation, journal before mutation, post-operation check.
+
+The ADB transport currently refuses the apply variant, so step 3 also needs
+the separately approved widening of that transport to the mutating command.
 
 ## Known limits
 
