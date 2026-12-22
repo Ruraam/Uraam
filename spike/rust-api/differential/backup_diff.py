@@ -92,6 +92,19 @@ def base_responses(all_packages=None, active=None):
         "getprop ro.product.model": {"stdout": "SM-S926B\n"},
         "getprop ro.build.version.release": {"stdout": "16\n"},
         "getprop ro.build.version.oneui": {"stdout": "8.0\n"},
+        # Code availability for the restoration-list candidates.
+        "dumpsys package com.example.a": {
+            "stdout": "Package [com.example.a]:\n  codePath=/system/app/A/A.apk\n"
+        },
+        "test -e /system/app/A/A.apk": {"status": 0},
+        "dumpsys package com.example.b": {
+            "stdout": "Package [com.example.b]:\n  codePath=/system/app/B/B.apk\n"
+        },
+        "test -e /system/app/B/B.apk": {"status": 0},
+        "dumpsys package com.example.absent": {
+            "stdout": "Package [com.example.absent]:\n  codePath=/system/app/Absent/Absent.apk\n"
+        },
+        "test -e /system/app/Absent/Absent.apk": {"status": 0},
     }
 
 
@@ -553,6 +566,33 @@ def main() -> int:
             )
         else:
             print("guarded timeout: uncertain journal blocks the restart")
+
+        # H. Missing APK code: Rust refuses with a distinct verdict. Bash, on
+        # main, still attempts it; the companion Bash PR fixes that side, so
+        # the divergence is named here instead of hidden.
+        responses = base_responses()
+        responses["test -e /system/app/Absent/Absent.apk"] = {"status": 1}
+        workspace.write_fixture(responses)
+        _, attempts = workspace.bash_restore(output)
+        _, body = workspace.rust_plan(output)
+        verdicts = {
+            entry["package"]: entry["verdict"] for entry in body.get("entries", [])
+        }
+        operations = [
+            operation["package"] for operation in body.get("operations", [])
+        ]
+        if (
+            "com.example.absent" in operations
+            or verdicts.get("com.example.absent") != "APK_MISSING"
+        ):
+            failures.append(
+                f"missing APK: rust operations {operations} verdicts {verdicts}"
+            )
+        else:
+            print(
+                "missing APK: rust refuses com.example.absent (APK_MISSING), "
+                f"bash still attempts {attempts} [named divergence until the Bash fix]"
+            )
 
     print("== backup/restore differential ==")
     print(f"failures: {len(failures)}")

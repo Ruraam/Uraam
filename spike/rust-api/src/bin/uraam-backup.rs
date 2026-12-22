@@ -24,9 +24,10 @@ use uraam_api::contract::{EXIT_BACKEND, EXIT_DEVICE, EXIT_ENGINE, EXIT_USAGE, er
 use uraam_api::limits::Limits;
 use uraam_api::plan::PlanIdentity;
 use uraam_api::restore::{
-    MAX_SCRIPT_BYTES, RestorePlan, RestorePlanError, RestoreRunRequest, RestoreScript,
-    RestoreState, execute_guarded, execute_simulated,
+    MAX_SCRIPT_BYTES, RestoreCheck, RestorePlan, RestorePlanError, RestoreRunRequest,
+    RestoreScript, RestoreState, execute_guarded, execute_simulated,
 };
+use uraam_api::reversibility::DeviceCodeSource;
 use uraam_api::session::ActiveTransport;
 use uraam_api::state::DeviceInventoryState;
 use uraam_api::transport::{DeviceProperty, PackageListMode, Session};
@@ -241,6 +242,7 @@ fn run(options: &Options) -> Result<(i32, Value), Failure> {
                 &all,
                 &active_packages,
                 catalogue,
+                active.transport(),
                 false,
             ),
             "simulate" => plan(
@@ -249,6 +251,7 @@ fn run(options: &Options) -> Result<(i32, Value), Failure> {
                 &all,
                 &active_packages,
                 catalogue,
+                active.transport(),
                 true,
             ),
             "guarded" => guarded(
@@ -324,6 +327,7 @@ fn plan(
     all: &InstalledPackages,
     active: &InstalledPackages,
     catalogue: &Catalogue,
+    transport: &dyn uraam_api::transport::Transport,
     simulate: bool,
 ) -> Result<(i32, Value), Failure> {
     let path = options.backup.as_deref().expect("checked");
@@ -336,7 +340,10 @@ fn plan(
         active,
         catalogue,
         Protection::URAAM,
-        options.allow_legacy,
+        &RestoreCheck {
+            code: &DeviceCodeSource::new(transport),
+            allow_legacy: options.allow_legacy,
+        },
     ) {
         Ok(restore) => restore,
         Err(RestorePlanError::Stale(reasons)) => {
@@ -401,7 +408,10 @@ fn guarded(
         active_packages,
         catalogue,
         Protection::URAAM,
-        options.allow_legacy,
+        &RestoreCheck {
+            code: &DeviceCodeSource::new(active.transport()),
+            allow_legacy: options.allow_legacy,
+        },
     ) {
         Ok(restore) => restore,
         Err(RestorePlanError::Stale(reasons)) => {
@@ -446,6 +456,7 @@ fn guarded(
             .document
             .pointer("/integrity/value")
             .and_then(Value::as_str),
+        code: &DeviceCodeSource::new(active.transport()),
         reconcile: options.reconcile.as_deref(),
         confirmation: options.confirm.as_deref().expect("checked"),
     };

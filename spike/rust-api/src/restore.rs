@@ -6,10 +6,18 @@
 //! become a [`RestoreOperation`]; its private field is the
 //! [`ProfileAddressableId`] proof.
 //!
-//! The simulated executor is driven by a script of responses. It never calls a
-//! device, `pm`, or a process: the "install" is data consumed from the script.
-//! Real restoration would require a mutating command that this step
-//! deliberately does not add.
+//! The executable path is [`execute_guarded`]: shared mutation lock, durable
+//! journal, explicit confirmation and a typed [`RestoreTransport`]. The
+//! simulated transport is driven by a script; the real one is
+//! `AdbRestoreTransport` and runs only `pm install-existing --user 0`.
+//!
+//! **Limit, observed on a real device:** `install-existing` restores a package
+//! only while its APK code survives the uninstall. A per-user uninstall of the
+//! last user deletes a data app's code, while the package record stays in
+//! `pm list packages -u`; the restore then fails. The plan therefore carries a
+//! code-availability verdict (`APK_MISSING`) and the executor revalidates it
+//! under the lock. Backing up user APKs is a separate, tracked question; it is
+//! never the same thing as backing up app data.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
@@ -28,6 +36,7 @@ use crate::apply::{
 use crate::backup::{Backup, BackupState};
 use crate::mutation::MutationSummary;
 use crate::plan::{InventorySnapshot, PlanIdentity, StaleReason};
+use crate::reversibility::{Reversibility, ReversibilitySource};
 use crate::sha256::sha256_hex;
 use crate::state::{DeviceInventoryState, PackageState};
 use crate::transport::TransportError;
@@ -39,6 +48,7 @@ pub const MAX_SCRIPT_BYTES: u64 = 1024 * 1024;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RestoreVerdict {
     Restorable,
+    ApkMissing,
     AlreadyPresent,
     AbsentFromDevice,
     Protected,
@@ -52,6 +62,7 @@ impl RestoreVerdict {
     pub fn as_str(self) -> &'static str {
         match self {
             RestoreVerdict::Restorable => "RESTORABLE",
+            RestoreVerdict::ApkMissing => "APK_MISSING",
             RestoreVerdict::AlreadyPresent => "ALREADY_PRESENT",
             RestoreVerdict::AbsentFromDevice => "ABSENT_FROM_DEVICE",
             RestoreVerdict::Protected => "PROTECTED",
@@ -68,6 +79,8 @@ pub struct RestoreEntry {
     pub package: PackageId,
     pub verdict: RestoreVerdict,
     pub risk: Option<RiskLevel>,
+    /// Code availability: the only proof that `install-existing` can work.
+    pub code: Reversibility,
 }
 
 /// A package that may be restored. Private fields; built only in
@@ -87,6 +100,7 @@ impl RestoreOperation {
 pub struct RestoreSummary {
     pub entries: usize,
     pub restorable: usize,
+    pub apk_missing: usize,
     pub already_present: usize,
     pub absent_from_device: usize,
     pub protected: usize,
@@ -94,6 +108,14 @@ pub struct RestoreSummary {
     pub unknown_blocked: usize,
     pub absent_from_catalogue: usize,
     pub single_segment: usize,
+}
+
+/// The checks that are not device inventory: APK code availability and the
+/// legacy opt-in.
+#[derive(Clone)]
+pub struct RestoreCheck<'a> {
+    pub code: &'a dyn ReversibilitySource,
+    pub allow_legacy: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -127,7 +149,7 @@ impl RestorePlan {
         active: &InstalledPackages,
         catalogue: &Catalogue,
         protection: Protection,
-        allow_legacy: bool,
+        check: &RestoreCheck<'_>,
     ) -> Result<Self, RestorePlanError> {
         let inventory = InventorySnapshot::from_installed(all);
         let state = backup.check(identity, &inventory, catalogue.revision());
@@ -135,7 +157,7 @@ impl RestorePlan {
             BackupState::Stale(reasons) => {
                 return Err(RestorePlanError::Stale(reasons.clone()));
             }
-            BackupState::LegacyUnverified if !allow_legacy => {
+            BackupState::LegacyUnverified if !check.allow_legacy => {
                 return Err(RestorePlanError::LegacyUnverified);
             }
             _ => {}
@@ -149,6 +171,11 @@ impl RestorePlan {
         let packages: BTreeSet<&PackageId> = backup.apps.iter().collect();
         for package in packages {
             let mut risk = None;
+            // Only a package that would otherwise be restorable triggers a
+            // device read, and the verdict is kept for the report.
+            let mut code_verdict = Reversibility::Unavailable {
+                reason: "NOT_APPLICABLE".to_owned(),
+            };
             let verdict = if !package.as_str().contains('.') {
                 RestoreVerdict::SingleSegment
             } else if protection.is_protected(package.as_str()) {
@@ -161,7 +188,15 @@ impl RestorePlan {
                     RiskLevel::Unsafe => RestoreVerdict::Unsafe,
                     RiskLevel::Unknown => RestoreVerdict::Unknown,
                     _ if active.contains(package) => RestoreVerdict::AlreadyPresent,
-                    _ if all.contains(package) => RestoreVerdict::Restorable,
+                    _ if all.contains(package) => {
+                        code_verdict = check.code.evaluate(package);
+                        // Presence in the inventory is not proof: the APK
+                        // must exist on the device.
+                        match code_verdict {
+                            Reversibility::Unavailable { .. } => RestoreVerdict::ApkMissing,
+                            _ => RestoreVerdict::Restorable,
+                        }
+                    }
                     _ => RestoreVerdict::AbsentFromDevice,
                 }
             } else if active.contains(package) {
@@ -180,6 +215,7 @@ impl RestorePlan {
                     });
                     summary.restorable += 1;
                 }
+                RestoreVerdict::ApkMissing => summary.apk_missing += 1,
                 RestoreVerdict::AlreadyPresent => summary.already_present += 1,
                 RestoreVerdict::AbsentFromDevice => summary.absent_from_device += 1,
                 RestoreVerdict::Protected => summary.protected += 1,
@@ -193,6 +229,12 @@ impl RestorePlan {
                 package: package.clone(),
                 verdict,
                 risk,
+                code: std::mem::replace(
+                    &mut code_verdict,
+                    Reversibility::Unavailable {
+                        reason: "NOT_APPLICABLE".to_owned(),
+                    },
+                ),
             });
         }
         Ok(Self {
@@ -235,6 +277,7 @@ impl RestorePlan {
                 "package": entry.package.as_str(),
                 "verdict": entry.verdict.as_str(),
                 "risk": entry.risk.map(RiskLevel::label),
+                "code": entry.code.to_json(),
             })).collect::<Vec<_>>(),
             "operations": self.operations.iter().map(|operation| json!({
                 "package": operation.package.as_str(),
@@ -243,6 +286,7 @@ impl RestorePlan {
             "summary": {
                 "entries": self.summary.entries,
                 "restorable": self.summary.restorable,
+                "apk_missing": self.summary.apk_missing,
                 "already_present": self.summary.already_present,
                 "absent_from_device": self.summary.absent_from_device,
                 "protected": self.summary.protected,
@@ -648,6 +692,8 @@ pub struct RestoreRunRequest<'a> {
     pub catalogue_sha256: &'a str,
     pub backup_path: &'a str,
     pub backup_sha256: Option<&'a str>,
+    /// APK code availability, evaluated again under the lock.
+    pub code: &'a dyn ReversibilitySource,
     /// Acknowledge a pending journal for exactly this package.
     pub reconcile: Option<&'a str>,
     /// The exact `RESTORE N` confirmation.
@@ -861,6 +907,13 @@ where
                 package: package.as_str().to_owned(),
             });
         }
+        // The APK code is what `install-existing` reinstalls: a change since
+        // planning is refused here, under the lock, before any journal write.
+        if request.code.evaluate(package).is_unavailable() {
+            return Err(ApplyError::ReversibilityLost {
+                package: package.as_str().to_owned(),
+            });
+        }
     }
     let total = request.plan.operations().len();
     if request.confirmation != format!("RESTORE {total}") {
@@ -918,6 +971,18 @@ where
                 },
             ));
             stopped = Some("STATE_CHANGED".to_owned());
+            continue;
+        }
+        // Immediately before the mutation, under the lock: the code may have
+        // disappeared since the pre-batch check.
+        if request.code.evaluate(&package).is_unavailable() {
+            entries.push((
+                package,
+                PackageRestoreState::Skipped {
+                    reason: "APK_MISSING".to_owned(),
+                },
+            ));
+            stopped = Some("APK_MISSING".to_owned());
             continue;
         }
         let revalidated = RevalidatedRestoreOperation {
@@ -1059,6 +1124,15 @@ mod tests {
         PackageId::parse_profile(value).unwrap()
     }
 
+    /// Code availability for tests that are not about the APK check.
+    struct Guaranteed;
+
+    impl ReversibilitySource for Guaranteed {
+        fn evaluate(&self, _: &PackageId) -> Reversibility {
+            Reversibility::Guaranteed
+        }
+    }
+
     fn identity() -> PlanIdentity {
         PlanIdentity {
             backend: "ADB".to_owned(),
@@ -1124,7 +1198,10 @@ mod tests {
             &installed(&["com.example.present"]),
             &catalogue(),
             Protection::URAAM,
-            false,
+            &RestoreCheck {
+                code: &Guaranteed,
+                allow_legacy: false,
+            },
         )
         .unwrap()
     }
@@ -1162,6 +1239,173 @@ mod tests {
     }
 
     #[test]
+    fn apk_missing_is_a_distinct_restore_verdict() {
+        let mut saved = backup(&["com.example.ok"]);
+        saved.inventory = Some(inventory(&["com.example.ok"]));
+        let all = installed(&["com.example.ok"]);
+        let plan = RestorePlan::build(
+            &saved,
+            &identity(),
+            &all,
+            &installed(&[]),
+            &catalogue(),
+            Protection::URAAM,
+            &RestoreCheck {
+                code: &MissingApk,
+                allow_legacy: false,
+            },
+        )
+        .unwrap();
+        let entry = &plan.entries()[0];
+        assert_eq!(entry.verdict, RestoreVerdict::ApkMissing);
+        assert_eq!(entry.verdict.as_str(), "APK_MISSING");
+        assert_eq!(entry.code.to_json()["reason"], "APK_MISSING");
+        assert!(plan.operations().is_empty());
+        assert_eq!(plan.summary().apk_missing, 1);
+        assert_eq!(plan.summary().restorable, 0);
+        assert_eq!(plan.to_json()["summary"]["apk_missing"], 1);
+    }
+
+    #[test]
+    fn read_only_and_writable_code_are_both_restorable_but_named() {
+        let mut saved = backup(&["com.example.ok"]);
+        saved.inventory = Some(inventory(&["com.example.ok"]));
+        let all = installed(&["com.example.ok"]);
+        for (source, expected) in [
+            (&Guaranteed as &dyn ReversibilitySource, "guaranteed"),
+            (&WritableApk, "conditional"),
+        ] {
+            let plan = RestorePlan::build(
+                &saved,
+                &identity(),
+                &all,
+                &installed(&[]),
+                &catalogue(),
+                Protection::URAAM,
+                &RestoreCheck {
+                    code: source,
+                    allow_legacy: false,
+                },
+            )
+            .unwrap();
+            assert_eq!(plan.entries()[0].verdict, RestoreVerdict::Restorable);
+            assert_eq!(plan.entries()[0].code.status(), expected);
+            assert_eq!(plan.operations().len(), 1);
+        }
+    }
+
+    struct MissingApk;
+
+    impl ReversibilitySource for MissingApk {
+        fn evaluate(&self, _: &PackageId) -> Reversibility {
+            Reversibility::Unavailable {
+                reason: "APK_MISSING".to_owned(),
+            }
+        }
+    }
+
+    struct WritableApk;
+
+    /// Guaranteed for the pre-batch check, unavailable immediately before the
+    /// mutation: simulates the APK disappearing between the two reads.
+    struct FlakyCode(std::cell::Cell<usize>);
+
+    impl ReversibilitySource for FlakyCode {
+        fn evaluate(&self, _: &PackageId) -> Reversibility {
+            let call = self.0.get();
+            self.0.set(call + 1);
+            if call == 0 {
+                Reversibility::Guaranteed
+            } else {
+                Reversibility::Unavailable {
+                    reason: "APK_MISSING".to_owned(),
+                }
+            }
+        }
+    }
+
+    fn execute_with_code(
+        plan: &RestorePlan,
+        lock: &std::path::Path,
+        journal: &std::path::Path,
+        identity: &PlanIdentity,
+        script: &mut RestoreScript,
+        code: &dyn ReversibilitySource,
+    ) -> Result<GuardedRestoreReport, ApplyError> {
+        let inventory = script.state().clone();
+        let observed = identity.clone();
+        execute_guarded(
+            RestoreRunRequest {
+                plan,
+                lock_path: lock,
+                journal_path: journal,
+                identity,
+                catalogue_revision: "rev",
+                catalogue_sha256: "rev-sha",
+                backup_path: "backup.json",
+                backup_sha256: None,
+                code,
+                reconcile: None,
+                confirmation: "RESTORE 1",
+            },
+            || {
+                Ok(RestoreState {
+                    identity: observed.clone(),
+                    inventory: inventory.clone(),
+                })
+            },
+            script,
+        )
+    }
+
+    #[test]
+    fn a_code_change_after_planning_is_refused_under_the_lock() {
+        let dir = TempDir::new();
+        let lock = dir.path().join("apply.lock");
+        let journal = dir.path().join("journal.json");
+        let plan = plan(&["com.example.ok"]);
+        let current = identity();
+
+        // APK gone before the batch: refused with no journal and no mutation.
+        let mut script = guarded_script("com.example.ok", json!({"result": "success"}), &[]);
+        let error = execute_with_code(&plan, &lock, &journal, &current, &mut script, &MissingApk)
+            .unwrap_err();
+        assert!(matches!(error, ApplyError::ReversibilityLost { .. }));
+        assert!(!journal.exists());
+        assert_eq!(
+            script.state().package_state(&id("com.example.ok")),
+            PackageState::UninstalledForUser
+        );
+
+        // APK gone between the pre-batch read and the mutation: skipped, no
+        // started event, no command.
+        let mut script = guarded_script("com.example.ok", json!({"result": "success"}), &[]);
+        let report = execute_with_code(
+            &plan,
+            &lock,
+            &journal,
+            &current,
+            &mut script,
+            &FlakyCode(std::cell::Cell::new(0)),
+        )
+        .unwrap();
+        assert_eq!(report.stopped(), Some("APK_MISSING"));
+        assert!(!journal.exists());
+        assert_eq!(
+            script.state().package_state(&id("com.example.ok")),
+            PackageState::UninstalledForUser
+        );
+    }
+
+    impl ReversibilitySource for WritableApk {
+        fn evaluate(&self, _: &PackageId) -> Reversibility {
+            Reversibility::Conditional {
+                reason: "WRITABLE_APK".to_owned(),
+            }
+        }
+    }
+
+    #[test]
     fn stale_backup_is_refused() {
         let mut other = identity();
         other.model = "Other".to_owned();
@@ -1172,7 +1416,10 @@ mod tests {
             &installed(&[]),
             &catalogue(),
             Protection::URAAM,
-            false,
+            &RestoreCheck {
+                code: &Guaranteed,
+                allow_legacy: false,
+            },
         );
         assert!(matches!(result, Err(RestorePlanError::Stale(_))));
     }
@@ -1192,7 +1439,10 @@ mod tests {
                 &active,
                 &catalogue(),
                 Protection::URAAM,
-                false
+                &RestoreCheck {
+                    code: &Guaranteed,
+                    allow_legacy: false,
+                }
             ),
             Err(RestorePlanError::LegacyUnverified)
         ));
@@ -1204,7 +1454,10 @@ mod tests {
                 &active,
                 &catalogue(),
                 Protection::URAAM,
-                true
+                &RestoreCheck {
+                    code: &Guaranteed,
+                    allow_legacy: true,
+                }
             )
             .is_ok()
         );
@@ -1222,7 +1475,10 @@ mod tests {
             &installed(&[]),
             &catalogue(),
             Protection::URAAM,
-            false,
+            &RestoreCheck {
+                code: &Guaranteed,
+                allow_legacy: false,
+            },
         )
         .unwrap();
         let mut script = RestoreScript::from_json(&json!({
@@ -1251,7 +1507,10 @@ mod tests {
             &installed(&[]),
             &catalogue(),
             Protection::URAAM,
-            false,
+            &RestoreCheck {
+                code: &Guaranteed,
+                allow_legacy: false,
+            },
         )
         .unwrap();
         let mut script = RestoreScript::from_json(&json!({
@@ -1325,6 +1584,7 @@ mod tests {
                 catalogue_sha256: "rev-sha",
                 backup_path: "backup.json",
                 backup_sha256: None,
+                code: &Guaranteed,
                 reconcile,
                 confirmation,
             },
@@ -1349,7 +1609,10 @@ mod tests {
             &installed(&[]),
             &catalogue(),
             Protection::URAAM,
-            false,
+            &RestoreCheck {
+                code: &Guaranteed,
+                allow_legacy: false,
+            },
         )
         .unwrap();
         let document = json!({
@@ -1710,6 +1973,7 @@ mod tests {
                 catalogue_sha256: "rev-sha",
                 backup_path: "backup.json",
                 backup_sha256: None,
+                code: &Guaranteed,
                 reconcile: None,
                 confirmation: "RESTORE 2",
             },

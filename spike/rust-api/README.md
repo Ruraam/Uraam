@@ -173,15 +173,16 @@ python3 differential/api_diff.py
 
 Release profile: Cargo defaults (opt-level 3, no LTO, 16 codegen units,
 panic=unwind, no strip). Sizes are `llvm-strip-19` on copies of the default
-(production) build. The latest read-only Termux smoke ran that production
-build on the S24+ (fixture refused on the device, environment variable
-without effect, outputs identical to glibc).
+(production) build. A read-only Termux smoke of an earlier production build
+ran on the S24+ (fixture refused on the device, environment variable without
+effect, outputs identical to glibc); the current build has not been
+re-executed because the device is offline.
 
 | Target | Unstripped | Stripped | Status |
 |---|---:|---:|---|
-| aarch64-unknown-linux-gnu (glibc) | 5 078 704 B | **660 224 B** | built, executed |
-| x86_64-unknown-linux-gnu (glibc) | 5 078 528 B | **660 224 B** | built and executed natively |
-| aarch64-linux-android (Bionic, dynamic) | 5 021 272 B | **624 312 B** | built with NDK r30 sysroot + rust-lld; production smoke on the S24+ matched glibc |
+| aarch64-unknown-linux-gnu (glibc) | 5 080 536 B | **660 224 B** | built, executed |
+| x86_64-unknown-linux-gnu (glibc) | 5 080 352 B | **660 224 B** | built and executed natively |
+| aarch64-linux-android (Bionic, dynamic) | 5 024 864 B | **626 872 B** | built with NDK r30 sysroot + rust-lld; an earlier production build was smoked on the S24+ and matched glibc, this one awaits the device |
 
 `cargo build --locked` was used for all three targets; `Cargo.lock` is
 committed and unchanged by the builds.
@@ -287,9 +288,9 @@ Plan binary sizes:
 
 | Target | Unstripped | Stripped |
 |---|---:|---:|
-| aarch64 glibc | 5 267 592 B | **791 296 B** |
-| x86_64 glibc | 5 267 400 B | **791 296 B** |
-| aarch64 Bionic dynamic | 5 195 504 B | **742 400 B** |
+| aarch64 glibc | 5 274 016 B | **791 296 B** |
+| x86_64 glibc | 5 273 936 B | **791 296 B** |
+| aarch64 Bionic dynamic | 5 217 248 B | **758 312 B** |
 
 Plan timing (median): real ADB 2 564.32 ms total, of which 2 431.93 ms ADB
 transport and 132.39 ms outside transport (process start, discovery, parsing,
@@ -363,9 +364,9 @@ the device.
 
 | Target | Unstripped | Stripped |
 |---|---:|---:|
-| aarch64 glibc | 5 441 872 B | **922 368 B** |
-| x86_64 glibc | 5 441 792 B | **922 368 B** |
-| aarch64 Bionic dynamic | 5 390 920 B | **890 784 B** |
+| aarch64 glibc | 5 448 264 B | **922 368 B** |
+| x86_64 glibc | 5 448 240 B | **922 368 B** |
+| aarch64 Bionic dynamic | 5 414 616 B | **907 888 B** |
 
 Timing (median): backup creation on the real device 1 666.12 ms total,
 1 623.38 ms ADB transport, 42.74 ms outside; restore dry-run 1 570.44 ms total,
@@ -426,11 +427,18 @@ transport can only receive its own typed command. `uraam-backup guarded`
 exposes the chain with `--confirm`, `--journal`, `--lock`, `--reconcile`, and
 `--adb` or `--fixture`/`--script`.
 
+The restore plan gets a code-availability verdict too: a package that is
+uninstalled for user 0 but whose APK path is empty or nonexistent is
+`APK_MISSING` (distinct from absent-from-device), never `RESTORABLE`, and the
+guarded executor re-checks the code under the lock immediately before every
+`started` event: a change between planning and execution is refused without
+mutation. Splits are all required, invalid paths and read errors are refused.
 The native cycle `ACTIVE → UNINSTALLED_FOR_USER → ACTIVE` is an integration
 test on one lock and one journal; the Bash/Rust differential (`backup_diff.py`)
-compares the guarded restore attempts with the Bash restore and proves that a
-timeout leaves an uncertain journal that blocks the restart. A real restore is
-not executed: it needs Rom's Go on `PROTOCOL-real-cycle.md`.
+compares the guarded restore attempts with the Bash restore, names the
+`APK_MISSING` divergence until the Bash PR lands, and proves that a timeout
+leaves an uncertain journal that blocks the restart. A real restore is not
+executed: it needs Rom's Go on `PROTOCOL-real-cycle.md`.
 
 **Journal and recovery (hardened after the step-7 audit).**
 
@@ -454,6 +462,16 @@ not executed: it needs Rom's Go on `PROTOCOL-real-cycle.md`.
   as persisted states: a restart blocks on pending ones and never reuses them
   silently.
 
+**Reversibility before apply.** Every selected operation carries a verdict read
+from the device before any uninstall: `guaranteed` (the APK code exists on a
+read-only partition, so `install-existing` can always restore it),
+`conditional` (the code exists on a writable partition, so the uninstall may
+delete it) or `unavailable` (no code path, a path that does not exist, an
+invalid path or a read error). Presence in `pm list packages -u` is never a
+proof. The plan shows the verdict (per operation and in the summary), and
+apply re-reads it under the lock: a changed or unavailable verdict refuses
+with `ReversibilityLost` before any journal write.
+
 **Backup prerequisite.** Apply refuses a legacy-unverified backup and a backup
 that is stale against the current identity/inventory/catalogue.
 
@@ -466,9 +484,9 @@ garbage confirmation.
 
 | Target | Unstripped | Stripped | Status |
 |---|---:|---:|---|
-| aarch64 glibc | 5 352 320 B | **856 832 B** | built, executed |
-| x86_64 glibc | 5 352 152 B | **856 832 B** | built and executed natively |
-| aarch64 Bionic dynamic | 5 294 192 B | **819 456 B** | built with NDK r30 sysroot + rust-lld; production smoke on the S24+ matched glibc |
+| aarch64 glibc | 5 366 008 B | **856 832 B** | built, executed |
+| x86_64 glibc | 5 365 904 B | **856 832 B** | built and executed natively |
+| aarch64-linux-android (Bionic, dynamic) | 5 335 960 B | **847 208 B** | built with NDK r30 sysroot + rust-lld; an earlier production build was smoked on the S24+ and matched glibc, this one awaits the device |
 
 Timing (median): fixture-driven hardened chain 61.02 ms (50 runs, no
 transport). The real-device split measured in step 7 (2 645.52 ms total,
@@ -619,6 +637,23 @@ differentials is a temporary path passed explicitly.
   authorizes data, never a relaxation.
 - The real full-cycle protocol is `PROTOCOL-real-cycle.md`, prepared for Rom.
 
+### Reversibility and APK availability (2026-12-22)
+
+- Apply plans carry a per-operation reversibility verdict (`guaranteed`,
+  `conditional`, `unavailable`) read from the device before any uninstall, and
+  apply re-reads it under the lock.
+- Restore plans carry a code verdict: a package whose APK path is missing is
+  `APK_MISSING`, not `RESTORABLE`; the guarded executor revalidates the code
+  under the lock immediately before each mutation. Splits, invalid paths and
+  read errors are covered by named tests.
+- The Bash restore gets the same `APK_MISSING` refusal in PR #28.
+- The failed full-cycle report of the previous test is kept unrewritten; the
+  reason (a data app's code does not survive a per-user uninstall) is now
+  documented here and in the code.
+- User APK backup/restore (splits included, integrity and identity checked) is
+  tracked as [#29](https://github.com/Ruraam/Uraam/issues/29) and is never an
+  app-data backup.
+
 ## Known limits
 
 - Real ADB is covered; **Shizuku and root are not**. A real `rish`/`su` path
@@ -683,6 +718,14 @@ differentials is a temporary path passed explicitly.
   apply binaries, not plan/backup.
 - Application data is not backed up: only package state is restored, and no
   data-recovery promise is made.
+- `install-existing` restores a package only while its APK code survives the
+  uninstall. On the S24+, a per-user uninstall of the last user deleted a data
+  app's APK while its package record stayed in `-u`; the restore then failed
+  (`NameNotFoundException`) and the journal stayed uncertain until manual
+  reconciliation. The plan now names `APK_MISSING` and the Bash restore is
+  fixed in PR #28. Backing up user APKs (splits included) is tracked as issue
+  [#29](https://github.com/Ruraam/Uraam/issues/29); it is never an app-data
+  backup.
 - SIGKILL resilience is demonstrated; durability under a real power loss is
   not (the fsync order is the argument, a container cannot cut power).
 - CI: `.github/workflows/rust-api-spike.yml` runs the glibc tests and the

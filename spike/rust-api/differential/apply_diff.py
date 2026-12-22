@@ -47,6 +47,11 @@ BASE_RESPONSES = {
     "pm list packages -s --user 0": {"stdout": "package:com.example.a\n"},
     "pm list packages -3 --user 0": {"stdout": "package:com.example.b\n"},
     "pm list packages -d --user 0": {"stdout": ""},
+    # Reversibility reads: the code exists on a read-only partition.
+    "pm path --user 0 com.example.a": {"stdout": "package:/system/app/A/A.apk\n"},
+    "pm path --user 0 com.example.b": {"stdout": "package:/system/app/B/B.apk\n"},
+    "test -e /system/app/A/A.apk": {"status": 0},
+    "test -e /system/app/B/B.apk": {"status": 0},
 }
 
 

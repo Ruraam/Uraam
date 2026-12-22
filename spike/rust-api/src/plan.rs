@@ -20,6 +20,8 @@ use std::collections::BTreeSet;
 
 use serde_json::{Value, json};
 
+use crate::reversibility::{Reversibility, ReversibilitySource};
+
 use uraam_core::catalogue::Catalogue;
 use uraam_core::inventory::InstalledPackages;
 use uraam_core::package::{PackageId, ProfileAddressableId};
@@ -86,14 +88,20 @@ pub struct PlannedOperation {
     package: ProfileAddressableId,
     risk: SafeRisk,
     action: PlanAction,
+    reversibility: Reversibility,
 }
 
 impl PlannedOperation {
-    fn from_selection(selected: &SelectablePackage, action: PlanAction) -> Self {
+    fn from_selection(
+        selected: &SelectablePackage,
+        action: PlanAction,
+        reversibility: Reversibility,
+    ) -> Self {
         Self {
             package: selected.addressable().clone(),
             risk: selected.risk(),
             action,
+            reversibility,
         }
     }
 
@@ -109,11 +117,16 @@ impl PlannedOperation {
         self.action
     }
 
+    pub fn reversibility(&self) -> &Reversibility {
+        &self.reversibility
+    }
+
     fn to_json(&self) -> Value {
         json!({
             "package": self.package.as_str(),
             "action": self.action.as_str(),
-            "risk": self.risk.label()
+            "risk": self.risk.label(),
+            "reversibility": self.reversibility.to_json()
         })
     }
 }
@@ -437,6 +450,7 @@ pub struct PlanInputs<'a> {
     pub installed: &'a InstalledPackages,
     pub catalogue: &'a Catalogue,
     pub catalogue_sha256: &'a str,
+    pub reversibility: &'a dyn ReversibilitySource,
     pub protection: Protection,
     pub action: PlanAction,
     pub selection: Option<&'a str>,
@@ -515,8 +529,13 @@ impl Plan {
         let mut operations = Vec::new();
         if let Some(selection) = &selection {
             for index in selection.indices() {
-                let operation =
-                    PlannedOperation::from_selection(&selectable[*index], inputs.action);
+                let operation = PlannedOperation::from_selection(
+                    &selectable[*index],
+                    inputs.action,
+                    inputs
+                        .reversibility
+                        .evaluate(selectable[*index].addressable().package()),
+                );
                 operations_by_index[*index] = Some(operation.clone());
                 operations.push(operation);
             }
@@ -671,7 +690,12 @@ impl Plan {
                 "unknown_blocked": self.summary.unknown_blocked,
                 "protected": self.summary.protected,
                 "single_segment": self.summary.single_segment,
-                "missing": self.summary.missing
+                "missing": self.summary.missing,
+                "reversibility": {
+                    "guaranteed": self.operations.iter().filter(|operation| operation.reversibility.is_guaranteed()).count(),
+                    "conditional": self.operations.iter().filter(|operation| matches!(operation.reversibility, Reversibility::Conditional { .. })).count(),
+                    "unavailable": self.operations.iter().filter(|operation| operation.reversibility.is_unavailable()).count()
+                }
             }
         })
     }
@@ -788,6 +812,14 @@ mod tests {
         .unwrap()
     }
 
+    struct GuaranteedCode;
+
+    impl ReversibilitySource for GuaranteedCode {
+        fn evaluate(&self, _: &PackageId) -> Reversibility {
+            Reversibility::Guaranteed
+        }
+    }
+
     fn identity(model: &str) -> PlanIdentity {
         PlanIdentity {
             backend: "ADB".to_owned(),
@@ -811,6 +843,7 @@ mod tests {
             installed,
             catalogue,
             catalogue_sha256: "rev-sha256",
+            reversibility: &GuaranteedCode,
             protection: Protection::URAAM,
             action: PlanAction::Uninstall,
             selection,

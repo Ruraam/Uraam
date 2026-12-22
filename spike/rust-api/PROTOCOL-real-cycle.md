@@ -1,96 +1,86 @@
-# Real full-cycle test protocol (Rust apply → Rust restore)
+# Real full-cycle test protocol (Rust apply → Rust restore), system package
 
-Status: **prepared, not executed**. Every mutation below needs Rom's explicit Go
-on this filled protocol. Step 8 stays suspended, Bash stays the production
-reference.
+Status: **filled, waiting for Rom's validation and Go**. Bash stays the
+production reference, step 8 stays suspended, and nothing here runs without
+Rom's explicit confirmation.
 
-## What is and is not promised
+Previous attempt: the dedicated data APK could not be restored because a
+per-user uninstall deleted its code. That failure is kept as is
+(`install-existing` only restores while the APK code survives). This protocol
+therefore uses a **system package whose APK lives on a read-only partition**,
+where the code provably survives.
 
-- A URAAM backup is a **restoration list of package names**, not application
-  data and not APKs. It records which packages were missing for user 0.
-- `pm uninstall -k --user 0 <pkg>` removes the package for user 0 and keeps the
-  APK and its data on the device; `pm install-existing --user 0 <pkg>`
-  reinstalls the existing APK.
-- **Package state is what this protocol verifies.** Recovery of application
-  data is not promised and not tested: no test here proves that data would
-  survive a real uninstall, a failure, or a device change.
+## Candidate
 
-## Candidates and isolation
+- Package: `com.samsung.android.app.dofviewer` (Advanced, system priv-app).
+- Catalogue: the pinned production `Configs/uad/uad_lists.json` with
+  `Configs/uad/source.json`; **no test catalogue** is needed or used.
+- APK (last observed): `/system/priv-app/DualOutFocusViewer_V/DualOutFocusViewer_V.apk`,
+  versionName 11.0.25, versionCode 1102500000.
+- Rom may name another package; every field below is then re-verified.
 
-Preferred, in order:
+## Why this is reversible (proved before any mutation)
 
-1. **Dedicated test APK** `com.uraam.test.restorable` (committed in `test-apk/`,
-   SHA-256 `1fef735e…`) plus an **isolated test catalogue**: a copy of the
-   pinned `Configs/uad/uad_lists.json` with one added entry
-   `{"removal": "Recommended"}` for the test package. The copy is approved by
-   its exact hash:
-   `--allow-unpinned-catalogue <sha256>` (printed by the refusal or by
-   `sha256sum`). The bundled catalogue is never modified.
-2. If Rom refuses (1): a reversible package already labelled Recommended or
-   Advanced by the pinned catalogue, named here: `________________`.
-
-The test package must be `ACTIVE`, present in `pm list packages -u --user 0`,
-and have an existing APK (`pm path`).
-
-## Preconditions (read-only, all verified before asking for Go)
-
-| Check | Command | Expected | Filled |
+| Property | Command | Expected | Filled |
 |---|---|---|---|
-| Device identity | `uraam-plan ... --adb` output `identity` | SM-S926B, One UI, ADB | `________` |
-| Serial redaction | every saved output | no serial | `________` |
-| Test package active | `pm list packages --user 0` | contains it | `________` |
-| Test package in full inventory | `pm list packages -u --user 0` | contains it | `________` |
-| Test package not disabled | `pm list packages -d --user 0` | absent | `________` |
-| APK present | `pm path --user 0 <pkg>` | one path | `________` |
-| Version | `dumpsys package <pkg>` | versionName `________` versionCode `________` | `________` |
-| Saved APK hash | `adb pull <apk>` + `sha256sum` | `________` | `________` |
-| Fresh Rust backup | `uraam-backup create --adb --catalogue ... --output ...` | created, verified | `________` |
-| Backup catalogue pin | catalogue hash in the backup revision | `________` | `________` |
-| One-operation plan | `uraam-plan --adb --profile ... --selection 1` | 1 operation, uninstall | `________` |
-| Journal archived | `Logs/debloat/active-operation.json` absent or archived | `________` | `________` |
-| Lock free | `flock -n Logs/debloat/apply.lock true` | exit 0 | `________` |
-| Rom present | explicit | yes | `________` |
+| APK path exists on a read-only partition | `pm path --user 0 <pkg>` | `/system/...`, mounted read-only | `________` |
+| Partition is read-only | `mount \| grep ' /system '` | `ro,` | `________` |
+| Code path exists | `dumpsys package <pkg> \| grep codePath=` + `adb shell ls -l <path>` | one existing file | `________` |
+| Present in full inventory | `pm list packages -u --user 0` | contains it | `________` |
+| Active, not disabled | `pm list packages --user 0`, `-d` | active, not disabled | `________` |
+| Version | `dumpsys package <pkg>` | versionName `________` | `________` |
+| Engine verdict | `uraam-plan ... --adb` operation `reversibility` | `guaranteed` | `________` |
 
-## Operation 1: apply (uninstall for user 0)
+A guaranteed verdict means the APK is on a read-only partition: a per-user
+uninstall cannot delete it, so `install-existing` can restore it.
 
-Command (serial redacted):
+## Preconditions
+
+| Check | Expected | Filled |
+|---|---|---|
+| Device identity (model, OEM, ROM) via `uraam-plan` | SM-S926B, One UI, ADB | `________` |
+| Serial never reported | all outputs redacted | `________` |
+| Fresh Rust backup (`uraam-backup create --adb --catalogue Configs/uad/uad_lists.json`) | created, verified, 0600 | `________` |
+| One-operation plan (`uraam-plan --adb --profile ... --selection 1`) | 1 operation, uninstall, reversibility guaranteed | `________` |
+| Journal known and archived (`Logs/debloat/active-operation.json`) | absent or archived | `________` |
+| Lock free (`flock -n Logs/debloat/apply.lock true`) | exit 0 | `________` |
+| Rom present | yes | `________` |
+
+## Operation 1: apply (`APPLY 1`)
 
 ```bash
 uraam-apply --plan <plan.json> --backup <backup.json> \
   --catalogue Configs/uad/uad_lists.json \
-  [--allow-unpinned-catalogue <test-catalogue-sha256>] \
   --adb --confirm "APPLY 1" \
   --journal Logs/debloat/active-operation.json --lock Logs/debloat/apply.lock
 ```
 
-Before asking Rom to type `APPLY 1`, print the plan, the backup path/hash, the
-journal state and the lock state. **Rom types `APPLY 1` himself.**
+Before asking: print the plan (including `reversibility`), the backup path and
+hash, the journal state and the lock state. **Rom types `APPLY 1` himself.**
 
-After the command, verify independently (never from the engine's own report):
+Independent verification after:
 
 ```bash
-pm list packages --user 0 | grep -x package:<pkg>   # must be absent
-pm list packages -u --user 0 | grep -x package:<pkg> # must still be present
-pm list packages -d --user 0 | grep -x package:<pkg> # must be absent
-pm path --user 0 <pkg>                               # must be empty
+pm list packages --user 0 | grep -x package:<pkg>   # absent
+pm list packages -u --user 0 | grep -x package:<pkg> # present
+pm list packages -d --user 0 | grep -x package:<pkg> # absent
+pm path --user 0 <pkg>                               # empty
+adb shell ls -l <apk>                                # still exists (read-only)
 ```
 
-Record: precise before state `________`, after state `________`, journal final
-`________` (expected `cleared`, event `started` then `cleared`, catalogue hash,
-plan hash, backup path/hash, `package_before ACTIVE`, `package_after
-UNINSTALLED_FOR_USER`), report `device_mutation.status` `________` (expected
-`confirmed` on the real path).
+Record: before `________`, after `________`, journal `________` (expected
+`cleared`), report `device_mutation.status` `________` (expected `confirmed`
+with the package named).
 
-## Operation 2: restore (guarded)
+## Operation 2: restore (`RESTORE 1`)
 
-Fresh plan and backup are **not** needed for restore, but the restore plan is
-rebuilt against the current state; the guarded run revalidates under the lock.
-Confirm the restore plan lists exactly one operation.
+The restoration list must contain the package with its code path available.
+Build it from the post-uninstall state (or narrow a full backup to the package)
+and verify its integrity. Then:
 
 ```bash
 uraam-backup guarded --backup <restoration-list.json> \
-  --catalogue Configs/uad/uad_lists.json \
-  [--allow-unpinned-catalogue <sha>] --adb \
+  --catalogue Configs/uad/uad_lists.json --adb \
   --confirm "RESTORE 1" \
   --journal Logs/debloat/active-operation.json --lock Logs/debloat/apply.lock
 ```
@@ -100,49 +90,56 @@ uraam-backup guarded --backup <restoration-list.json> \
 Independent verification:
 
 ```bash
-pm list packages --user 0 | grep -x package:<pkg>   # present again
-pm list packages -u --user 0 | grep -x package:<pkg> # present
-pm path --user 0 <pkg>                               # same APK path as before
+pm list packages --user 0 | grep -x package:<pkg>   # present
+pm path --user 0 <pkg>                               # same APK path
 dumpsys package <pkg> | grep versionName=            # same version
+pm list packages -d --user 0 | grep -x package:<pkg> # absent
 ```
 
-Record: final state `________`, APK path `________` (expected identical),
-version `________` (expected identical), journal events `________` (restore
-`started` with `package_before UNINSTALLED_FOR_USER`, `cleared` with
-`package_after ACTIVE`).
+Record: final state `________`, APK path `________`, version `________`,
+journal events `________` (restore `started` with
+`package_before UNINSTALLED_FOR_USER`, `cleared` with `package_after ACTIVE`),
+report `device_mutation.status` `________` (expected `confirmed`).
 
 ## Stop criteria (any one: stop, report, no retry)
 
 - journal `uncertain` or `started` at the end of either operation;
 - state read failure, state mismatch, timeout, disconnection, truncated output;
-- device identity changed (model, OEM, ROM, serial hash);
-- package not `UNINSTALLED_FOR_USER` after apply, or not `ACTIVE` after restore;
+- device identity changed;
+- package not `UNINSTALLED_FOR_USER` after apply, not `ACTIVE` after restore;
 - APK path or version different after restore;
 - lock held by another process;
-- catalogue hash or revision different from the approved one.
+- catalogue hash or revision different from the pinned one;
+- reversibility verdict not `guaranteed` before apply.
 
-No automatic retry. No second attempt without a new explicit Go from Rom and a
-manual reconciliation of the journal.
+No automatic retry and no second attempt without a new Go from Rom and a
+manual journal reconciliation.
 
 ## Return net
 
-1. `pm install-existing --user 0 <pkg>` (the same command the guarded restore
-   uses).
-2. If that fails: reinstall from the saved APK (`adb install -r <apk>`), verify
-   its SHA-256 against the recorded hash, then **stop** and report.
+1. `pm install-existing --user 0 <pkg>`.
+2. If it fails: reinstall from the saved APK (`adb install -r`, hash verified)
+   for a data app, or report a system package that cannot be restored.
 3. Never delete the journal, the backup or the logs during the test.
 
 ## Cleanup (after Rom accepts the result)
 
-- Verify the test package is `ACTIVE` with the original APK path and version.
-- Remove ephemeral transfers from `/data/local/tmp` and Termux's `tmp`,
-  disclose them first, verify absence.
-- Keep the plan, backup, journal and logs as evidence (serial redacted).
-- Remove the isolated test catalogue copy only after the report is accepted.
+- Verify the package is `ACTIVE` with the original APK path and version.
+- Disclose and remove every ephemeral transfer, verify absence.
+- Keep plan, backup, journal and logs as evidence (serial redacted).
+- No test catalogue exists in this protocol; if one is introduced anyway,
+  remove it and verify its absence.
+
+## Data vs package state
+
+The backup is a restoration list of package names. It restores package state
+(and, for a kept data directory, whatever Android preserved). **No app-data
+recovery is promised or tested**, and an APK backup is never equated with an
+app-data backup.
 
 ## Go / No-Go
 
-- [ ] Every precondition row filled and green.
+- [ ] Every row above filled and green.
 - [ ] Rom has read this protocol and the stop criteria.
 - [ ] Rom types both confirmations himself.
 - [ ] No merge, tag or release is part of this test.

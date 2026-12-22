@@ -34,6 +34,7 @@ use crate::mutation::MutationSummary;
 use crate::plan::{
     InventorySnapshot, Plan, PlanAction, PlanIdentity, PlanSnapshot, PlanState, StaleReason,
 };
+use crate::reversibility::Reversibility;
 use crate::sha256::sha256_hex;
 use crate::state::{DeviceInventoryState, PackageState};
 use crate::transport::TransportError;
@@ -88,6 +89,8 @@ pub struct ApplyState {
     pub inventory: DeviceInventoryState,
     pub catalogue_revision: String,
     pub catalogue_sha256: String,
+    /// Fresh reversal verdicts, read under the lock.
+    pub reversibility: BTreeMap<PackageId, Reversibility>,
 }
 
 /// The part of a plan an apply needs, constructible from a live plan or from
@@ -96,6 +99,7 @@ pub struct ApplyState {
 pub struct ApplyPlanView {
     snapshot: PlanSnapshot,
     operations: Vec<(PackageId, PlanAction)>,
+    reversibility: BTreeMap<PackageId, Reversibility>,
 }
 
 impl ApplyPlanView {
@@ -106,6 +110,16 @@ impl ApplyPlanView {
                 .operations()
                 .iter()
                 .map(|operation| (operation.package().clone(), operation.action()))
+                .collect(),
+            reversibility: plan
+                .operations()
+                .iter()
+                .map(|operation| {
+                    (
+                        operation.package().clone(),
+                        operation.reversibility().clone(),
+                    )
+                })
                 .collect(),
         }
     }
@@ -121,6 +135,7 @@ impl ApplyPlanView {
             .and_then(Value::as_array)
             .ok_or_else(|| ApplyError::InvalidPlan("missing operations array".to_owned()))?;
         let mut parsed = Vec::new();
+        let mut reversibility = BTreeMap::new();
         let mut seen = BTreeSet::new();
         for (index, operation) in operations.iter().enumerate() {
             let package = operation
@@ -148,11 +163,21 @@ impl ApplyPlanView {
                     package.as_str()
                 )));
             }
+            let verdict = operation
+                .get("reversibility")
+                .and_then(Reversibility::from_json)
+                .ok_or_else(|| {
+                    ApplyError::InvalidPlan(format!(
+                        "operations[{index}].reversibility is missing or invalid"
+                    ))
+                })?;
+            reversibility.insert(package.clone(), verdict);
             parsed.push((package, action));
         }
         Ok(Self {
             snapshot,
             operations: parsed,
+            reversibility,
         })
     }
 
@@ -326,10 +351,21 @@ pub enum ApplyError {
     BackupStale(Vec<StaleReason>),
     PlanStale(Vec<StaleReason>),
     Locked,
-    JournalBlocked { package: String },
-    ReconcileMismatch { expected: String, given: String },
+    JournalBlocked {
+        package: String,
+    },
+    ReconcileMismatch {
+        expected: String,
+        given: String,
+    },
     IdentityMismatch,
-    OperationNoLongerSelectable { package: String },
+    OperationNoLongerSelectable {
+        package: String,
+    },
+    /// The APK code needed to undo an operation is no longer available.
+    ReversibilityLost {
+        package: String,
+    },
     StateRefresh(String),
     Journal(String),
     Transport(String),
@@ -378,6 +414,9 @@ impl ApplyError {
             ApplyError::OperationNoLongerSelectable { package } => {
                 format!("{package} is no longer selectable after revalidation")
             }
+            ApplyError::ReversibilityLost { package } => format!(
+                "the APK code for {package} is no longer available; refusing before any mutation"
+            ),
             ApplyError::StateRefresh(message) => {
                 format!("cannot refresh device state: {message}")
             }
@@ -446,10 +485,26 @@ where
             Some(request.catalogue),
             Protection::URAAM,
         ) {
-            PackageVerdict::Selectable(selected) => revalidated.push(RevalidatedOperation {
-                package: selected.addressable().clone(),
-                action: *action,
-            }),
+            PackageVerdict::Selectable(selected) => {
+                // The plan's reversal verdict must still hold, and an
+                // unavailable one is never applied.
+                match (
+                    request.plan.reversibility.get(package),
+                    state.reversibility.get(package),
+                ) {
+                    (Some(planned), Some(current))
+                        if !planned.is_unavailable() && planned == current => {}
+                    _ => {
+                        return Err(ApplyError::ReversibilityLost {
+                            package: package.as_str().to_owned(),
+                        });
+                    }
+                }
+                revalidated.push(RevalidatedOperation {
+                    package: selected.addressable().clone(),
+                    action: *action,
+                })
+            }
             _ => {
                 return Err(ApplyError::OperationNoLongerSelectable {
                     package: package.as_str().to_owned(),
@@ -1465,6 +1520,14 @@ mod tests {
         PackageId::parse_profile(value).unwrap()
     }
 
+    struct GuaranteedCode;
+
+    impl crate::reversibility::ReversibilitySource for GuaranteedCode {
+        fn evaluate(&self, _: &PackageId) -> Reversibility {
+            Reversibility::Guaranteed
+        }
+    }
+
     fn installed(values: &[&str]) -> InstalledPackages {
         InstalledPackages::from_packages(values.iter().map(|value| id(value)))
     }
@@ -1504,6 +1567,7 @@ mod tests {
             installed: &active,
             catalogue: &catalogue(),
             catalogue_sha256: "rev-sha",
+            reversibility: &GuaranteedCode,
             protection: Protection::URAAM,
             action: PlanAction::Uninstall,
             selection: Some(&selection.join(",")),
@@ -1542,6 +1606,10 @@ mod tests {
             inventory,
             catalogue_revision: "rev".to_owned(),
             catalogue_sha256: "rev-sha".to_owned(),
+            reversibility: ["com.example.a", "com.example.b"]
+                .iter()
+                .map(|package| (id(package), Reversibility::Guaranteed))
+                .collect(),
         }
     }
 
@@ -2007,8 +2075,61 @@ mod tests {
             ApplyPlanView::from_json(&document),
             Err(ApplyError::InvalidPlan(_))
         ));
-        document["operations"] = json!([{"package": "com.example.a", "action": "uninstall"}]);
+        document["operations"] = json!([{
+            "package": "com.example.a", "action": "uninstall",
+            "reversibility": {"status": "guaranteed"}
+        }]);
         assert!(ApplyPlanView::from_json(&document).is_ok());
+        // A plan without the reversal verdict is refused: fail closed.
+        document["operations"] = json!([{"package": "com.example.a", "action": "uninstall"}]);
+        assert!(matches!(
+            ApplyPlanView::from_json(&document),
+            Err(ApplyError::InvalidPlan(_))
+        ));
+    }
+
+    #[test]
+    fn an_unavailable_or_changed_reversibility_is_refused() {
+        let (dir, mut view, saved, catalogue, inventory) = normal_setup();
+        let lock = dir.path().join("apply.lock");
+        let journal_path = dir.path().join("journal.json");
+
+        // The device says the code may not survive the uninstall.
+        let mut changed = state(inventory.clone());
+        changed.reversibility.insert(
+            id("com.example.a"),
+            Reversibility::Conditional {
+                reason: "WRITABLE_APK".to_owned(),
+            },
+        );
+        let mut transport = scripted();
+        assert!(matches!(
+            apply(
+                request(&view, &saved, &catalogue, &lock, &journal_path, "APPLY 2"),
+                || Ok(changed),
+                &mut transport
+            ),
+            Err(ApplyError::ReversibilityLost { .. })
+        ));
+        assert!(!journal_path.exists());
+
+        // The plan itself carries an unavailable verdict.
+        view.reversibility.insert(
+            id("com.example.a"),
+            Reversibility::Unavailable {
+                reason: "APK_MISSING".to_owned(),
+            },
+        );
+        let mut transport = scripted();
+        assert!(matches!(
+            apply(
+                request(&view, &saved, &catalogue, &lock, &journal_path, "APPLY 2"),
+                || Ok(state(inventory.clone())),
+                &mut transport
+            ),
+            Err(ApplyError::ReversibilityLost { .. })
+        ));
+        assert!(!journal_path.exists());
     }
 
     #[test]

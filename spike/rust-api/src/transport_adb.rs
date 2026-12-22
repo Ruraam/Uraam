@@ -111,6 +111,8 @@ impl AdbTransport {
             ReadCommand::ListPackages(_) => self.limits.inventory,
             ReadCommand::PackagePaths(_) => self.limits.paths,
             ReadCommand::PackageDump(_) => self.limits.dumpsys,
+            // `test -e` prints nothing; a tiny ceiling is enough.
+            ReadCommand::PathExists(_) => GETPROP_BYTES,
         }
     }
 }

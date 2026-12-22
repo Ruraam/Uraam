@@ -18,6 +18,7 @@ use uraam_api::session::ActiveTransport;
 use uraam_api::transport::Session;
 
 use uraam_api::catalogue_source::CatalogueSource;
+use uraam_api::reversibility::DeviceReversibility;
 use uraam_core::catalogue::Catalogue;
 use uraam_core::profile_loader::load_profile_packages;
 use uraam_core::protection::Protection;
@@ -101,6 +102,7 @@ fn main() -> ExitCode {
             &inventory,
             catalogue,
             source.sha256(),
+            transport,
         )
     };
 
@@ -185,6 +187,7 @@ fn build_plan(
     inventory: &uraam_core::inventory::InstalledPackages,
     catalogue: &Catalogue,
     catalogue_sha256: &str,
+    transport: &dyn uraam_api::transport::Transport,
 ) -> Result<Value, Failure> {
     let profile = options.profile.as_deref().expect("checked");
     let packages = load_profile_packages(Path::new(profile))
@@ -196,6 +199,7 @@ fn build_plan(
         installed: inventory,
         catalogue,
         catalogue_sha256,
+        reversibility: &DeviceReversibility::new(transport),
         protection: Protection::URAAM,
         action,
         selection: options.selection.as_deref(),

@@ -20,6 +20,7 @@ pub mod mutation;
 pub mod package_info;
 pub mod plan;
 pub mod restore;
+pub mod reversibility;
 pub mod session;
 pub mod sha256;
 pub mod state;

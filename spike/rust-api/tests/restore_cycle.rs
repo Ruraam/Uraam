@@ -14,8 +14,9 @@ use uraam_api::apply::{
 use uraam_api::backup::{Backup, BackupOutcome};
 use uraam_api::plan::{InventorySnapshot, PlanIdentity, PlanSnapshot};
 use uraam_api::restore::{
-    RestorePlan, RestoreRunRequest, RestoreScript, RestoreState, execute_guarded,
+    RestoreCheck, RestorePlan, RestoreRunRequest, RestoreScript, RestoreState, execute_guarded,
 };
+use uraam_api::reversibility::Reversibility;
 use uraam_api::state::DeviceInventoryState;
 
 use uraam_core::catalogue::Catalogue;
@@ -116,7 +117,11 @@ fn active_uninstalled_active_cycle_shares_one_lock_and_one_journal() {
         catalogue_sha256: "rev-sha".to_owned(),
     };
     let mut plan_document = snapshot.to_json();
-    plan_document["operations"] = json!([{"package": "com.example.a", "action": "uninstall"}]);
+    plan_document["operations"] = json!([{
+        "package": "com.example.a",
+        "action": "uninstall",
+        "reversibility": {"status": "guaranteed"}
+    }]);
     let plan = ApplyPlanView::from_json(&plan_document).unwrap();
     let mut transport = SimulatedApplyTransport::new(before.clone())
         .script("com.example.a", vec![ApplyResponse::Success]);
@@ -137,6 +142,10 @@ fn active_uninstalled_active_cycle_shares_one_lock_and_one_journal() {
                 inventory: before.clone(),
                 catalogue_revision: "rev".to_owned(),
                 catalogue_sha256: "rev-sha".to_owned(),
+                reversibility: std::collections::BTreeMap::from([(
+                    id("com.example.a"),
+                    Reversibility::Guaranteed,
+                )]),
             })
         },
         &mut transport,
@@ -150,6 +159,8 @@ fn active_uninstalled_active_cycle_shares_one_lock_and_one_journal() {
 
     // 2. Restore plan from the post-apply state: UNINSTALLED_FOR_USER -> ACTIVE.
     let after = inventory(&["com.example.a"], &[]);
+    let mut code = std::collections::BTreeMap::new();
+    code.insert(id("com.example.a"), Reversibility::Guaranteed);
     let restore_plan = RestorePlan::build(
         &backup,
         &identity,
@@ -157,7 +168,10 @@ fn active_uninstalled_active_cycle_shares_one_lock_and_one_journal() {
         &after.active,
         &catalogue,
         Protection::URAAM,
-        false,
+        &RestoreCheck {
+            code: &code,
+            allow_legacy: false,
+        },
     )
     .unwrap();
     assert_eq!(restore_plan.operations().len(), 1);
@@ -185,6 +199,10 @@ fn active_uninstalled_active_cycle_shares_one_lock_and_one_journal() {
             catalogue_sha256: "rev-sha",
             backup_path: "backup.json",
             backup_sha256: None,
+            code: &std::collections::BTreeMap::from([(
+                id("com.example.a"),
+                Reversibility::Guaranteed,
+            )]),
             reconcile: None,
             confirmation: "RESTORE 1",
         },

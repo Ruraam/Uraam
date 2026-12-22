@@ -161,6 +161,26 @@ pub enum ReadCommand {
     ListPackages(PackageListMode),
     PackagePaths(PackageId),
     PackageDump(PackageId),
+    /// Whether one strictly validated absolute path exists on the device.
+    PathExists(ValidatedAbsolutePath),
+}
+
+/// An absolute device path that passed the closed path grammar.
+///
+/// Private field, no public constructor: the only way to build one is
+/// [`ValidatedAbsolutePath::parse`], so it can never carry a shell
+/// metacharacter into `test -e`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ValidatedAbsolutePath(String);
+
+impl ValidatedAbsolutePath {
+    pub fn parse(path: &str) -> Option<Self> {
+        crate::package_info::valid_apk_path(path).then(|| Self(path.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
 impl ReadCommand {
@@ -173,6 +193,7 @@ impl ReadCommand {
                 format!("pm path --user 0 {package}")
             }
             ReadCommand::PackageDump(package) => format!("dumpsys package {package}"),
+            ReadCommand::PathExists(path) => format!("test -e {}", path.as_str()),
         }
     }
 
@@ -228,6 +249,9 @@ impl ReadCommand {
                 "package".to_owned(),
                 package.as_str().to_owned(),
             ],
+            ReadCommand::PathExists(path) => {
+                vec!["test".to_owned(), "-e".to_owned(), path.as_str().to_owned()]
+            }
         }
     }
 }
@@ -261,6 +285,10 @@ impl DeviceCommand {
 
     pub fn package_dump(package: PackageId) -> Self {
         Self::Read(ReadCommand::PackageDump(package))
+    }
+
+    pub fn path_exists(path: ValidatedAbsolutePath) -> Self {
+        Self::Read(ReadCommand::PathExists(path))
     }
 
     /// The read command, if this is not a mutation.

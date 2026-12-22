@@ -13,7 +13,8 @@ use serde_json::json;
 use uraam_api::backup::{Backup, IntegrityState};
 use uraam_api::catalogue_source::CatalogueSource;
 use uraam_api::plan::{InventorySnapshot, Plan, PlanAction, PlanIdentity, PlanInputs};
-use uraam_api::restore::{RestorePlan, RestoreVerdict};
+use uraam_api::restore::{RestoreCheck, RestorePlan, RestoreVerdict};
+use uraam_api::reversibility::Reversibility;
 use uraam_api::sha256::sha256_hex;
 
 use uraam_core::inventory::InstalledPackages;
@@ -145,12 +146,17 @@ fn a_plan_from_an_approved_catalogue_still_refuses_protected_and_blocked() {
         "com.example.unknown",
         "com.example.a",
     ]);
+    let code: std::collections::BTreeMap<_, _> = installed
+        .iter()
+        .map(|package| (package.clone(), Reversibility::Guaranteed))
+        .collect();
     let plan = Plan::build(PlanInputs {
         profile: Some("profile.json".to_owned()),
         packages: &packages,
         installed: &installed,
         catalogue: source.catalogue(),
         catalogue_sha256: source.sha256(),
+        reversibility: &code,
         protection: Protection::URAAM,
         action: PlanAction::Uninstall,
         selection: Some("1"),
@@ -195,6 +201,16 @@ fn a_restore_from_an_approved_catalogue_keeps_every_category_blocked() {
         created_at: Some("20260101_000000".to_owned()),
         device: Some("Phone".to_owned()),
     };
+    let code: std::collections::BTreeMap<_, _> = [
+        "android",
+        "com.android.systemui",
+        "com.example.unsafe",
+        "com.example.unknown",
+        "com.example.a",
+    ]
+    .iter()
+    .map(|name| (id(name), Reversibility::Guaranteed))
+    .collect();
     let plan = RestorePlan::build(
         &backup,
         &identity(),
@@ -202,7 +218,10 @@ fn a_restore_from_an_approved_catalogue_keeps_every_category_blocked() {
         &installed(&[]),
         source.catalogue(),
         Protection::URAAM,
-        false,
+        &RestoreCheck {
+            code: &code,
+            allow_legacy: false,
+        },
     )
     .unwrap();
     let verdicts: Vec<(&str, RestoreVerdict)> = plan

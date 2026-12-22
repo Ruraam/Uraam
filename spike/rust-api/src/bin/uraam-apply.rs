@@ -20,6 +20,7 @@ use uraam_api::catalogue_source::CatalogueSource;
 use uraam_api::contract::{EXIT_ENGINE, EXIT_USAGE, error_body};
 use uraam_api::limits::Limits;
 use uraam_api::plan::PlanIdentity;
+use uraam_api::reversibility::{DeviceReversibility, ReversibilitySource};
 use uraam_api::session::ActiveTransport;
 use uraam_api::state::DeviceInventoryState;
 use uraam_api::transport::{PackageListMode, Session};
@@ -200,6 +201,17 @@ fn run(options: &Options) -> Result<Value, Failure> {
             },
             catalogue_revision: catalogue.revision().to_owned(),
             catalogue_sha256: source.sha256().to_owned(),
+            // Read under the lock: the plan's verdict must still hold.
+            reversibility: plan
+                .operations()
+                .iter()
+                .map(|(package, _)| {
+                    (
+                        package.clone(),
+                        DeviceReversibility::new(read_transport).evaluate(package),
+                    )
+                })
+                .collect(),
         })
     };
     let journal = options

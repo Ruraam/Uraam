@@ -27,7 +27,7 @@ pub fn parse_apk_paths(raw: &str) -> Vec<String> {
 }
 
 /// `^(/[A-Za-z0-9._~+=,@%-]+)+$`
-fn valid_apk_path(path: &str) -> bool {
+pub(crate) fn valid_apk_path(path: &str) -> bool {
     let mut parts = path.split('/');
     if parts.next() != Some("") {
         return false;
@@ -49,6 +49,19 @@ fn valid_apk_path(path: &str) -> bool {
         any = true;
     }
     any
+}
+
+/// `codePath=` from a package dump.
+///
+/// The package record keeps a code path even after the APK is deleted, so the
+/// caller must validate the path grammar and check that it exists on device
+/// before treating it as available code.
+pub fn parse_code_path(dump: &str) -> Option<String> {
+    dump.lines()
+        .find_map(|line| line.trim().strip_prefix("codePath="))
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .map(str::to_owned)
 }
 
 /// First `versionName=` capture. An empty capture is returned as `Some("")`
