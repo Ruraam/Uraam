@@ -57,3 +57,4 @@ jobs:
           cargo build --release --locked --manifest-path spike/rust-api/Cargo.toml
           python3 spike/rust-api/differential/api_diff.py
           python3 spike/rust-api/differential/plan_diff.py
+          python3 spike/rust-api/differential/backup_diff.py

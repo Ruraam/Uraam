@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 pub mod api;
+pub mod backup;
 pub mod cli;
 pub mod contract;
 pub mod device;
@@ -15,6 +16,8 @@ pub mod fixture;
 pub mod limits;
 pub mod package_info;
 pub mod plan;
+pub mod restore;
 pub mod session;
+pub mod sha256;
 pub mod transport;
 pub mod transport_adb;
