@@ -471,7 +471,7 @@ def case_bash_restore_lock_gap() -> None:
     end = text.index("\n}\n", start)
     body = text[start:end]
     locked = "acquire_apply_lock" in body
-    journal_checked = "active-operation.json" in body or "Journal" in body
+    journal_checked = "recover_pending_operation" in body
     if locked:
         check("Bash restore acquires the apply lock", True)
     else:

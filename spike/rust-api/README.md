@@ -770,9 +770,12 @@ For Rom's decision, all of:
 - The journal recovery path is exercised in Rust tests and in the crash
   harness, not against a real interrupted device operation.
 - The Bash and Rust engines share `Logs/debloat/active-operation.json` and the
-  lock, but not the journal format: each refuses a pending journal written by
-  the other (fail-closed) and reconciliation is engine-specific. Unifying the
-  format is a separate design decision.
+  lock, but not the journal format. Documented and tested procedure
+  (`tests/cross_engine_lock.rs`): a pending journal is reconciled only by the
+  engine that wrote it (Bash `RECONCILE <pkg>`, Rust `--reconcile <pkg>`);
+  each engine refuses the other's pending journal; a cleared Rust journal
+  remains as history and must be archived before Bash runs. Never delete an
+  unreconciled journal. Unifying the format is a separate design decision.
 - The lock is advisory: a participant that does not take it is not excluded.
   PR #27 fixes the two remaining Bash participants (restore, APK installer).
 - A real restore transport exists but has not been executed; the guarded

@@ -12,7 +12,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 
-use uraam_api::apply::{ApplyLock, Journal, JournalState};
+use uraam_api::apply::{ApplyLock, Journal, JournalIdentity, JournalRecord, JournalState};
+use uraam_api::plan::PlanIdentity;
+use uraam_api::state::PackageState;
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -204,4 +206,107 @@ fn both_engines_default_to_the_same_lock_path() {
     assert!(bash[debloat..next_after(debloat)].contains("acquire_apply_lock"));
     // Documented state on this branch: PR #27 adds the lock to these two.
     let _ = (restore, installer);
+}
+
+fn identity() -> PlanIdentity {
+    PlanIdentity {
+        backend: "ADB".to_owned(),
+        serial: Some("TEST-SERIAL".to_owned()),
+        model: "Phone".to_owned(),
+        oem: "samsung".to_owned(),
+        rom_name: "One UI".to_owned(),
+        rom_version: "8".to_owned(),
+    }
+}
+
+fn bash_recover(journal: &Path, dir: &Path, answer: &str) -> std::process::ExitStatus {
+    let script = format!(
+        r#"
+cd {repo:?} || exit 90
+export URAAM_TESTING=1
+source ./uraam.sh
+LOGD_DIR={logs:?}
+URAAM_OPERATION_JOURNAL={journal:?}
+URAAM_APPLY_LOCK="$LOGD_DIR/apply.lock"
+mkdir -p "$LOGD_DIR"
+EXEC_TYPE=ADB
+BACKEND_SERIAL=TEST-SERIAL
+CURRENT_MODEL=Phone
+backend_is_available() {{ return 0; }}
+device_package_list() {{ printf '%s\n' com.example.a; }}
+printf '%s\n' {answer:?} | recover_pending_operation
+"#,
+        repo = repo(),
+        logs = dir.join("bash-logs"),
+        journal = journal,
+        answer = answer
+    );
+    Command::new("bash")
+        .args(["-c", &script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap()
+}
+
+#[test]
+fn a_reconciled_journal_lets_the_other_engine_proceed() {
+    let dir = TempDir::new();
+    let journal_path = dir.path().join("active-operation.json");
+
+    // 1. A pending Bash journal: Rust refuses, Bash reconciles it, Rust runs.
+    fs::write(
+        &journal_path,
+        json!({
+            "version": 1, "state": "started", "timestamp": "2026-01-01T00:00:00Z",
+            "backend": "ADB", "serial": "TEST-SERIAL", "model": "Phone",
+            "action": "uninstall", "package": "com.example.a", "index": 1, "total": 1
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert!(matches!(
+        Journal::new(journal_path.clone()).inspect().unwrap().state,
+        JournalState::Uncertain { .. }
+    ));
+    assert!(bash_recover(&journal_path, dir.path(), "RECONCILE com.example.a").success());
+    assert_eq!(
+        Journal::new(journal_path.clone()).inspect().unwrap().state,
+        JournalState::Absent
+    );
+
+    // 2. A pending Rust journal: Bash refuses, Rust reconciles it, then the
+    //    cleared history is archived as the documented procedure says.
+    let identity = identity();
+    Journal::new(journal_path.clone())
+        .append_started(&JournalRecord {
+            package: "com.example.a".to_owned(),
+            action: Some("uninstall".to_owned()),
+            index: 1,
+            total: 1,
+            identity: Some(JournalIdentity::from_plan(&identity)),
+            catalogue_revision: Some("rev".to_owned()),
+            catalogue_sha256: Some("sha".to_owned()),
+            plan_sha256: Some("plan".to_owned()),
+            backup_path: None,
+            backup_sha256: None,
+            package_before: Some(PackageState::Active),
+            package_after: None,
+            reconciled: false,
+            timestamp: 0,
+        })
+        .unwrap();
+    assert!(!bash_recover(&journal_path, dir.path(), "NO").success());
+    assert!(journal_path.exists());
+
+    Journal::new(journal_path.clone())
+        .reconcile("com.example.a", &identity, PackageState::UninstalledForUser)
+        .unwrap();
+    // Bash cannot read a Rust history file, even cleared: archive it first.
+    assert!(!bash_recover(&journal_path, dir.path(), "NO").success());
+    let archive = journal_path.with_extension("history.json");
+    fs::rename(&journal_path, &archive).unwrap();
+    assert!(bash_recover(&journal_path, dir.path(), "NO").success());
+    assert!(archive.exists());
 }

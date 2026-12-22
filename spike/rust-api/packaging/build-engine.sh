@@ -22,13 +22,16 @@ if [[ "${1:-}" == "--verify" ]]; then
 fi
 
 # The engine version must match the production engine's version.
-engine_version="$(sed -n 's/.*ENGINE_VERSION: &str = "\([^"]*\)".*/\1/p' "$CRATE/src/contract.rs" | head -1)"
 shell_version="$(sed -n 's/^URAAM_VERSION="\([^"]*\)".*/\1/p' "$REPO/uraam.sh" | head -1)"
-[[ -n "$engine_version" ]] || { echo "cannot read ENGINE_VERSION" >&2; exit 1; }
-[[ "$engine_version" == "$shell_version" ]] || {
-    echo "ENGINE_VERSION $engine_version != URAAM_VERSION $shell_version" >&2
+[[ -n "$shell_version" ]] || { echo "cannot read URAAM_VERSION" >&2; exit 1; }
+# The compiled fallback must still name the production version.
+grep -Fq "None => \"$shell_version\"" "$CRATE/src/contract.rs" || {
+    echo "the ENGINE_VERSION fallback does not match URAAM_VERSION $shell_version" >&2
     exit 1
 }
+# Inject the production version instead of the compiled fallback.
+export URAAM_ENGINE_VERSION="$shell_version"
+engine_version="$shell_version"
 
 rm -rf "$OUT"
 mkdir -p "$OUT"
@@ -64,6 +67,15 @@ if [[ -n "$NDK" ]] && rustup target list --installed 2>/dev/null | grep -qx aarc
         --manifest-path "$CRATE/Cargo.toml"
     copy "aarch64-linux-android" aarch64 bionic
 fi
+
+# The injected version must be what the binary reports, not the fallback.
+native_api="$OUT/uraam-api-rs-$(uname -m)-glibc"
+[[ -x "$native_api" ]] || native_api="$OUT/uraam-api-rs-aarch64-glibc"
+reported="$("$native_api" device-info 2>/dev/null | sed -n 's/.*"version": "\([^"]*\)".*/\1/p' | head -1)"
+[[ "$reported" == "$shell_version" ]] || {
+    echo "packaged ENGINE_VERSION $reported != URAAM_VERSION $shell_version" >&2
+    exit 1
+}
 
 ( cd "$OUT" && sha256sum ./* > SHA256SUMS )
 echo "engine $engine_version written to $OUT"

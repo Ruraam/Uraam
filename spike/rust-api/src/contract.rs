@@ -4,9 +4,13 @@ use serde_json::{Value, json};
 
 /// URAAM engine version reported in the JSON payloads.
 ///
-/// It mirrors `URAAM_VERSION` in `uraam.sh`; bump both together. A future
-/// packaging step can inject it at build time instead.
-pub const ENGINE_VERSION: &str = "5.3.0";
+/// The packaging step injects `URAAM_ENGINE_VERSION` (taken from
+/// `URAAM_VERSION` in `uraam.sh`) at compile time. A plain `cargo build` uses
+/// the fallback, which must still match the production engine.
+pub const ENGINE_VERSION: &str = match option_env!("URAAM_ENGINE_VERSION") {
+    Some(version) => version,
+    None => "5.3.0",
+};
 
 /// Usage error, invalid command or invalid package identifier.
 pub const EXIT_USAGE: i32 = 2;
